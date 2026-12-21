@@ -6,16 +6,16 @@ A standalone [Fenestra](https://github.com/WonderLantern/Fenestra) `.wlm` module
 
 | Profile (menu **Lumix Video VR**) | Behavior in Movie Sport (Non-VR lenses only) |
 |---|---|
-| `Off (Stock Sport)` | Unpatches all four hooks, clears cave activation magic, and leaves stock Movie Sport (`1.40 Hz` cutoff, `25%` knee) untouched |
-| `Video Normal (BIS Mov)` (default) | `240 ms` soft-entry ramp, `60%` proportional stroke-centering knee (`960`), `70%` / `48 ms` anti-snap end-stop cushion (`940`), and bumpless `-1 / 8 ms` slewed pan follow (`900`) |
-| `Active I.S. (Walk)` | Stronger `60%` stroke-centering pull (`930`), `2x` faster pan entry slew (`-2 / 8 ms`), and Schmitt-trigger walking-oscillation detection (`960`) |
-| `Boost I.S. (Hold Env)` | Suppresses pan breakout below `85%` mechanical stroke for stationary / tripod-like handheld holds (`0.33 Hz` resting pole and `92.2%` knee when paired with `Direct 0x0F + 42Hz Env`) |
+| `Off (Stock Sport)` | Unpatches all four hooks, clears cave activation magic, resyncs stock `D2`, and leaves stock Movie Sport (`1.40 Hz` cutoff, `25%` knee) untouched |
+| `Video Normal (BIS Mov)` (default) | `480 ms` monotonic soft-entry (`85% -> 100%`, zero dip), `60%` proportional stroke-centering knee (`960`), `70%` / `48 ms` anti-snap end-stop cushion (`-2 / +1` slew to `940`), and bumpless `-1 / 8 ms` slewed pan follow (`900`) |
+| `Active I.S. (Walk)` | Stronger `60%` stroke-centering pull (`930` X/Y, `940` Roll), `2x` faster pan entry slew (`-2 / 8 ms`), and Schmitt-trigger walking-oscillation detection (`960 -> 900` across `50..70 mm`) |
+| `Boost I.S. (Hold Env)` | `0.214 Hz` stock-MCU resting pole floor (`m = 255`, `93.8%` knee, `140..240 mm` telephoto relaxation taper) with firmer `80 ms` sustained-velocity pan entry |
 
 | Base Mode | Underlying `BVR9` resting pole & velocity-gain knee |
 |---|---|
-| `Normal 0.60Hz + 42Hz Env` | Mode `0x01` (`0.602 Hz` X/Y resting cutoff, `75.0%` velocity-gain knee) + `42 Hz` `f_eff(t)` envelope |
-| `Active 1.01Hz + 42Hz Env` | Mode `0x02` (`1.011 Hz` X/Y resting cutoff, `50.0%` velocity-gain knee) + `42 Hz` `f_eff(t)` envelope |
-| `Direct 0x0F + 42Hz Env` (default) | Mode `0x0F` Direct scalar `168` (`0.758 Hz` cutoff, `65.6%` knee) in Video Normal / Active I.S., or scalar `236` (`0.330 Hz` cutoff, `92.2%` knee) in Boost I.S. |
+| `Normal 0.60Hz + 42Hz Env` | Mode `0x01` (`0.602 Hz` X/Y resting cutoff, `75.0%` velocity-gain knee) + independent per-axis `D2` weights & `42 Hz` `f_eff(t)` |
+| `Active 1.01Hz + 42Hz Env` | Mode `0x02` (`1.011 Hz` X/Y resting cutoff, `50.0%` velocity-gain knee) + independent per-axis `D2` weights & `42 Hz` `f_eff(t)` |
+| `Direct 0x0F + 42Hz Env` (default) | Focal-adaptive `0x0F` scalar `m = 192..245` (`0.602 -> 0.272 Hz` across `14..20+ mm`, `75.0..93.8%` knee) in Video Normal / Active I.S., or `m = 255..245` (`0.214 -> 0.272 Hz` across `14..240 mm`, `93.8%` knee) in Boost I.S., with dynamic pole pull & per-axis `D2` weights |
 
 > [!WARNING]
 > Firmware modules run with full privileges inside the camera firmware. A fault can freeze or
@@ -25,17 +25,17 @@ A standalone [Fenestra](https://github.com/WonderLantern/Fenestra) `.wlm` module
 ## Features
 
 - **Strictly Non-VR Lens Movie Sport Only**: Every hook enforces the same fail-closed predicate — active **only** when the camera is in **Movie mode**, resolved active VR is **Sport**, both optical-VR capability bits are zero, and a confirmed **Non-VR lens** (populated non-VR Z-mount or FTZ CPU lens, or explicit non-CPU manual/cinema lens) is attached. Photo Normal, Photo Sport, Video Normal, Video VR Off, and any optical-VR Z/FTZ lens remain **100% stock**.
-- **Wider Stroke Knee + `42 Hz` Supervisory Gain Envelope**: Reroutes outgoing `D2 00` / `D3 00` Sport mode commands away from stock Sport's `1.40 Hz` resting cutoff and `25%` velocity-gain knee onto a wider `BVR9` base mode (`0x01`, `0x02`, or `0x0F` Direct), while driving a smooth `42 Hz` shared X/Y effective-focal-length envelope (`f_eff(t)`) from validated `125.0 Hz` (`8.000 ms`) Hall displacement telemetry.
-- **Three Selectable Supervisory Envelopes**: Switch on-camera between `Video Normal (BIS Mov)`, `Active I.S. (Walk)`, `Boost I.S. (Hold Env)`, and `Off (Stock Sport)` without rebooting.
-- **Focus-Point VR Pan Taper**: Optional tapering of off-center Focus-Point VR AF-box offsets during active video pans.
-- **Readback-Verified Reversibility**: Selecting `Off (Stock Sport)` or stopping Fenestra clears and readback-verifies the cave activation magic first, restores and readback-verifies all four patched `.text` instructions before releasing ownership, and invalidates `BVRSVC` command deduplication flags so the controller resynchronizes on the next Live View or VR mode refresh.
+- **Focal-Adaptive Resting Pole + Independent Per-Axis `D2` Velocity Weights**: Inverts stock `BVR9`'s `0x0002A366` cutoff law (`0.602 -> 0.272 Hz` across `14..20+ mm`, `0.214 Hz` stock-MCU floor in Boost I.S., `93.8%` velocity-gain knee), drives independent 8-bit X/Y and 4-bit Roll velocity weights (`D2` `TXslot[6]=0x80`, `TXslot[8..12]`) via rate-limited bumpless `cmd 18` refreshes so a single-axis pan preserves `100%` orthogonal-axis stabilization, and fuses `BVR9`'s live `1 kHz` raw-gyro motion state (`RXslot+0x10/+0x28/+0x40 & 0x0F`) with deconvolved `125.0 Hz` (`8.000 ms`) Hall telemetry.
+- **Three Selectable Supervisory Envelopes**: Switch on-camera between `Video Normal (BIS Mov)`, `Active I.S. (Walk)`, `Boost I.S. (Hold Env)`, and `Off (Stock Sport)` without rebooting (zooming adjusts `Base` continuously without resetting controller state).
+- **Per-Axis Focus-Point VR Pan Taper**: Optional independent `(dx, dy)` tapering of off-center Focus-Point VR AF-box offsets during active video pans.
+- **Readback-Verified Reversibility**: Selecting `Off (Stock Sport)` or stopping Fenestra clears and readback-verifies the cave activation magic first, restores and readback-verifies all four patched `.text` instructions before releasing ownership, invalidates `BVRSVC` command deduplication flags, and emits a stock `cmd 18` resync when cached.
 
 ## Control-System Scope & Limitations
 
-`zf-lumixVR` operates strictly through `BVRSVC`'s existing `SIO inst7` supervisory packet fields and does not reprogram `BVR9` internal servo code:
+`zf-lumixVR` operates strictly through `BVRSVC`'s existing `SIO inst7` supervisory packet fields (`D2`/`D3` mode & 5-axis weights, `D0` `f_eff(t)` & Focus-Point offsets, and `RXslot` telemetry) without modifying `BVR9` MCU firmware:
 
-- **Resting Pole vs. Input-Gain Envelope**: `TXslot+0x42..+0x43` (`f_eff(t)`) scales X/Y input velocity excitation ($g \cdot u[n]$, converging to `1.00x` at rest inside `60%` stroke and tapering down to `0.35x` during pans or end-stop dwell). Free-decay dynamics ($y[n] = (1-k)y[n-1]$) are determined by the selected `BVR9` **Base Mode** (`0.602 Hz`, `1.011 Hz`, `0.758 Hz`, or `0.330 Hz` in `0x0F` Boost — not a `0.019 Hz` native integrator replacement), and Roll retains `BVR9`'s internal `1.400 Hz` resting pole.
-- **Shared X/Y Multiplier & Mode Latching**: Because `f_eff(t)` is a single scalar field, panning or high excursion on one translation axis attenuates stabilization gain across both X and Y. `BVR9` latches base-mode changes on `D2 00` / `D3 00` command events; after switching `Base Mode` or returning to `Off`, re-enter Movie Live View or toggle the camera VR setting to guarantee an immediate mode packet.
+- **Stock-MCU Pole Floor & Filter Order**: Without modifying `BVR9` MCU firmware, `BVR9` runs its native 1-stage (`6 dB/oct`) `8 kHz` leaky integrator (`0x24527`), whose lowest resting X/Y cutoff at maximum `0x0F` scalar `m = 255` is **`0.214 Hz`** (`k = 11`, $\tau = 0.745\text{ s}$ — `6.55x` longer than stock Sport's `1.400 Hz`, though higher than a `0.019 Hz` 3-stage `18 dB/oct` native cascade).
+- **Roll Resting Pole**: In stock `BVR9` factory tables, Roll's resting cutoff has zero `m`-slope and remains fixed at `1.400 Hz` (`k = 72`), though Roll pan velocity weight (`TXslot[10]`) is modulated during active Roll pans.
 
 ## Requirements
 
@@ -71,7 +71,7 @@ User selections persist across power cycles in `/FENESTRA/zlvr.sel` (`zf-lumix-v
 
 ## How it works
 
-At activation, the module preflight-checks four stock C 3.01 `BVRSVC` instruction words, uploads a freestanding `4,096 B` integer-only EL1 supervisory payload into unused DRAM-backed RX cave `0x412D0000..0x412D3FFF` (`16 KiB`), verifies two consecutive `BVRSVC` idle passes, and installs four single-instruction `B` trampolines (`0x40E81D40`, `0x40E8464C`, `0x40E85920`, `0x40E85220`) with readback verification prior to publishing the cave activation magic. All four hooks run synchronously on the single `BVRSVC` task and have zero address overlap with [zf-topscreen](https://github.com/QHXWL/zf-topscreen), [zf-burst-precapture](https://github.com/QHXWL/zf-burst-precapture), and [zf-crop](https://github.com/QHXWL/zf-crop). See [docs/lumix-video-vr.md](docs/lumix-video-vr.md) for architecture details and address tables.
+At activation, the module preflight-checks four stock C 3.01 `BVRSVC` instruction words, uploads a freestanding `6,960 B` integer-only EL1 supervisory payload into unused DRAM-backed RX cave `0x412D0000..0x412D3FFF` (`16 KiB`), verifies two consecutive `BVRSVC` idle passes, and installs four single-instruction `B` trampolines (`0x40E81D40`, `0x40E8464C`, `0x40E85920`, `0x40E85220`) with readback verification prior to publishing the cave activation magic. All four hooks run synchronously on the single `BVRSVC` task and have zero address overlap with [zf-topscreen](https://github.com/QHXWL/zf-topscreen), [zf-burst-precapture](https://github.com/QHXWL/zf-burst-precapture), and [zf-crop](https://github.com/QHXWL/zf-crop). See [docs/lumix-video-vr.md](docs/lumix-video-vr.md) for architecture details and address tables.
 
 ## Build & Host Tests
 

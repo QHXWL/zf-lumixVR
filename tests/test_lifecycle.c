@@ -20,7 +20,7 @@ static void reset_module_globals(void) {
     g_ui_caps = 0u;
     g_ui_ready = 0u;
     g_profile = 1u;
-    g_backend = 0u;
+    g_backend = 2u;
     g_taper_fp = 1u;
     g_cave_up = 0u;
     g_armed = 0u;
@@ -136,12 +136,12 @@ static void test_strict_sel_parser(void) {
 
     /* Reject malformed audit string "p=30 b=27" */
     assert(parse_sel_bytes((const uint8_t *)"p=30 b=27", 9u) == 0);
-    assert(g_profile == 1u && g_backend == 0u && g_taper_fp == 1u);
+    assert(g_profile == 1u && g_backend == 2u && g_taper_fp == 1u);
 
     /* Reject multi-digit out-of-range values even with valid header */
     const char bad1[] = "zf-lumix-vr p=30 b=27 f=1\n";
     assert(parse_sel_bytes((const uint8_t *)bad1, (uint32_t)strlen(bad1)) == 0);
-    assert(g_profile == 1u && g_backend == 0u);
+    assert(g_profile == 1u && g_backend == 2u);
 
     /* Reject trailing garbage characters or unknown keys */
     const char bad2[] = "zf-lumix-vr p=2x b=1 f=0\n";

@@ -161,7 +161,7 @@ static uint32_t    g_ui_caps;
 static uint32_t    g_ui_ready;
 
 static uint32_t    g_profile   = 1u; /* Default: Video Normal (BIS Mov) */
-static uint32_t    g_backend   = 0u; /* Default: Normal 0.60Hz + 42Hz Env */
+static uint32_t    g_backend   = 2u; /* Default: Direct 0x0F + 42Hz Env (focal-adaptive 0.60..0.27 Hz) */
 static uint32_t    g_taper_fp  = 1u; /* Default: Taper Focus-Point VR during pans */
 static uint32_t    g_cave_up;
 static uint32_t    g_armed;
@@ -1247,14 +1247,14 @@ int fenestra_module_entry(const FxModuleServices *base) {
         b.version = 1u;
         b.flags = FX_BIND_READ | FX_BIND_WRITE;
         b.capabilities = FX_SDK_NATIVE;
-        b.bytes = ZF_LVR_PAYLOAD_BYTES;
+        b.bytes = ZF_LVR_CAVE_BYTES;
         b.address = g_cave_pa;
-        copy_str(b.name, (uint32_t)sizeof(b.name), "zf.c301.lvr.cave");
+        copy_str(b.name, (uint32_t)sizeof(b.name), "zf.c301.lvr.c2");
         (void)fx_sdk_declare(&g_client, api, &b);
         break;
     }
     case ST_OPEN_CAVE:
-        (void)fx_sdk_open(&g_client, api, "zf.c301.lvr.cave", 1u);
+        (void)fx_sdk_open(&g_client, api, "zf.c301.lvr.c2", 1u);
         break;
     case ST_UPLOAD_CAVE: {
         uint32_t step = ZF_LVR_PAYLOAD_BYTES - g_upload_off;
