@@ -30,6 +30,13 @@ A standalone [Fenestra](https://github.com/WonderLantern/Fenestra) `.wlm` module
 - **Per-Axis Focus-Point VR Pan Taper**: Optional independent `(dx, dy)` tapering of off-center Focus-Point VR AF-box offsets during active video pans.
 - **Readback-Verified Reversibility**: Selecting `Off (Stock Sport)` or stopping Fenestra clears and readback-verifies the cave activation magic first, restores and readback-verifies all four patched `.text` instructions before releasing ownership, invalidates `BVRSVC` command deduplication flags, and emits a stock `cmd 18` resync when cached.
 
+## Lumix-Inspired Design (Not a 1:1 Port)
+
+> [!NOTE]
+> **In short:** `zf-lumixVR` is based on the same video stabilization principles as Lumix — adaptive panning, progressive recentering, end-stop cushioning, and walking compensation — recreated within Nikon's existing IBIS system. Because the underlying hardware and inner control loops are different, it will not behave identically; the goal is to get as close as possible to a Lumix-style video stabilization feel without modifying Nikon's `BVR9` MCU firmware.
+
+Lumix video stabilization uses adaptive control that changes its response depending on camera movement, intentional panning, and how close the sensor is to its mechanical travel limits. `zf-lumixVR` recreates that behavior using an original clean-room supervisory algorithm while retaining Nikon's original mechanical stabilization hardware and inner `8 kHz` VCM control loop. The primary architectural difference is that Lumix adjusts its multi-stage integrator filters directly, whereas `zf-lumixVR` drives Nikon's existing `BVR9` stabilization through base-mode selection (`0x0F` / `0x01` / `0x02`) and dynamic per-axis / effective-focal gain adjustment. Accordingly, this module is a **Lumix-inspired supervisory implementation rather than a 1:1 port**.
+
 ## Control-System Scope & Limitations
 
 `zf-lumixVR` operates strictly through `BVRSVC`'s existing `SIO inst7` supervisory packet fields (`D2`/`D3` mode & 5-axis weights, `D0` `f_eff(t)` & Focus-Point offsets, and `RXslot` telemetry) without modifying `BVR9` MCU firmware:
@@ -123,12 +130,16 @@ At activation, the module preflight-checks four stock C 3.01 `BVRSVC` instructio
 ## Disclaimer
 
 This is an unofficial, independent project. It is **not affiliated with, authorised, or endorsed
-by Nikon Corporation** or by the Fenestra / WonderLantern authors. "Nikon" and "Zf" are trademarks
-of their owners and are used only to describe compatibility.
+by Nikon Corporation**, **Panasonic Holdings Corporation**, or by the Fenestra / WonderLantern
+authors. "Nikon" and "Zf" are trademarks of their owners and are used only to describe
+compatibility. "Panasonic" and "Lumix" are trademarks of their owners and are referenced only to
+describe the adaptive video stabilization concepts that inspired this clean-room supervisory
+implementation, not to claim functional equivalence or a 1:1 port.
 
-This repository contains no Nikon firmware, no decrypted or modified firmware images, and no
-Nikon code; it contains only original source code, the minimal instruction words and addresses
-needed to verify the bound sites, and documentation. You must supply your own camera and firmware.
+This repository contains no Nikon or Panasonic firmware, no decrypted or modified firmware images,
+and no Nikon or Panasonic code; it contains only original source code, the minimal instruction
+words and addresses needed to verify the bound sites, and documentation. You must supply your own
+camera and firmware.
 
 The software is provided **as is, without warranty of any kind**. Modifying camera firmware
 behaviour can void your warranty, damage data, or make the camera malfunction. You are solely

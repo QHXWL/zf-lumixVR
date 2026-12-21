@@ -2,6 +2,9 @@
 
 # `zf-lumixVR` Technical Architecture (Nikon Zf C 3.01)
 
+> [!NOTE]
+> **Architectural Scope:** `zf-lumixVR` is a **Lumix-inspired clean-room supervisory implementation, not a 1:1 port**. It recreates adaptive pan following, progressive recentering, end-stop cushioning, and walking compensation on top of Nikon's stock mechanical IBIS hardware and inner `8 kHz` `BVR9` control loop via `SIO inst7` mode selection and dynamic per-axis / effective-focal gain modulation, rather than directly modifying multi-stage integrator filters inside MCU firmware.
+
 ## 1. Memory Map & Coexistence
 
 `zf-lumixVR` (`zf-lumix-vr.wlm`, module id `zf-lumix-vr`) owns a dedicated `16 KiB` DRAM-remapped RX cave at `0x412D0000..0x412D3FFF` (`4` contiguous `4 KiB` pages, verified all-zero in stock C 3.01):

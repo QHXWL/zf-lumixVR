@@ -10,12 +10,15 @@ This module is built against the Fenestra SDK headers (WonderLantern/Fenestra, C
 with the same permission). Those headers are not included here; they keep their own license and
 attribution. The module's state machine follows the pattern of the Fenestra Zf C 3.01 modules.
 
-No rights to Nikon firmware, trademarks, or third-party materials are granted. The project is
-not affiliated with or endorsed by Nikon or by the Fenestra authors, and the Fenestra authors
-have not reviewed this module.
+No rights to Nikon or Panasonic firmware, trademarks, or third-party materials are granted. The
+project is not affiliated with or endorsed by Nikon Corporation, Panasonic Holdings Corporation,
+or by the Fenestra authors, and the Fenestra authors have not reviewed this module. "Nikon" and
+"Zf" are used only to describe compatibility; "Panasonic" and "Lumix" are referenced only to
+describe the adaptive stabilization principles that inspired this clean-room supervisory
+implementation (it is not a 1:1 port).
 
-The repository contains no Nikon firmware, decrypted or modified firmware images, extracted
-modules, or vendor resources. The four-byte instruction words in `src/` and
+The repository contains no Nikon or Panasonic firmware, decrypted or modified firmware images,
+extracted modules, or vendor resources. The four-byte instruction words in `src/` and
 `tools/generate_payload.py` are the minimum needed to check that each preflight and hook site holds
 the expected C 3.01 instruction before it is changed. Users supply their own camera and firmware.
 
