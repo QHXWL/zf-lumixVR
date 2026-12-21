@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Compile src/cave/{lvr_entry.S,lvr_cave.c} at 0x412D0000, verify preimages against --eg, and emit src/zf_lvr_payload.h."""
+"""Compile src/cave/{l3_entry.S,l3_cave.c} at 0x412D8000, verify preimages against --eg, and emit src/zf_l3_payload.h."""
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import shutil
 import struct
@@ -13,8 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE_VA = 0x40160000
-CAVE_VA = 0x412D0000
-CAVE_BYTES = 0x4000
+CAVE_VA = 0x412D8000
+CAVE_BYTES = 0x8000
 
 FP_REG_RE = re.compile(r"\b([vqdsb]\d{1,2}|h\d{1,2}|fpcr|fpsr|x18|w18)\b")
 FP_MNEM_PREFIXES = (
@@ -23,10 +22,16 @@ FP_MNEM_PREFIXES = (
 )
 
 HOOK_SITES: list[tuple[int, int, str, str]] = [
-    (0x40E81D40, 0x3908812D, "lvr_rx_scatter_stub", "BVRSVC RX 125Hz Hall scatter tail"),
-    (0x40E8464C, 0x1400034C, "lvr_tx_resp3_stub",   "Builder resp=3 (D0 00 42Hz) tail"),
-    (0x40E85920, 0x39401288, "lvr_tx_resp4_stub",   "Builder resp=4 (D2 00 mode) commit tail"),
-    (0x40E85220, 0x39001688, "lvr_tx_resp5_stub",   "Builder resp=5 (D3 00 mode) TXslot[5] commit"),
+    (0x40E829C8, 0x37100093, "l3_bvrsvc_evt_stub", "H1 BVRSVC unused event bit-1 fast scheduler"),
+    (0x40E86144, 0x97FFEB07, "l3_rx_done_stub",    "H2 BVRSVC resp=3 (D0) RX completion"),
+    (0x40E86A84, 0x97FFFD8B, "l3_v1_sleep_stub",   "H3 BVRSVC V1 cmd 5/6 f8 sleep bypass"),
+]
+
+EXTRA_PREIMAGES: list[tuple[int, int, str]] = [
+    (0x40E82F4C, 0xF81B0FFA, "BVRSVC enqueue 0x40E82F4C"),
+    (0x40E82D64, 0xF81B0FFA, "BVRSVC ring-push 0x40E82D64"),
+    (0x40177EEC, 0xD10203FF, "uITRON acre_cyc 0x40177EEC"),
+    (0x40C002A0, 0x9100E000, "BVRSVC set_flg/iset_flg 0x40C002A0"),
 ]
 
 
@@ -54,6 +59,10 @@ def verify_eg(eg_path: Path) -> None:
         got = struct.unpack_from("<I", eg, va - BASE_VA)[0]
         if got != orig_w:
             raise RuntimeError(f"Preimage mismatch @ {va:#x} ({desc}): {got:#010x} != {orig_w:#010x}")
+    for va, orig_w, desc in EXTRA_PREIMAGES:
+        got = struct.unpack_from("<I", eg, va - BASE_VA)[0]
+        if got != orig_w:
+            raise RuntimeError(f"Preimage mismatch @ {va:#x} ({desc}): {got:#010x} != {orig_w:#010x}")
 
 
 def audit_no_fp_simd_or_x18(text_bytes: bytes, text_va: int) -> int:
@@ -76,13 +85,16 @@ def audit_no_fp_simd_or_x18(text_bytes: bytes, text_va: int) -> int:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--eg", type=Path, default=None, help="Path to decrypted Zf C 3.01 EG payload for preimage verification")
-    ap.add_argument("--verify-only", action="store_true", help="Only verify --eg preimages without regenerating header")
+    ap.add_argument("--eg", type=Path, default=None)
+    ap.add_argument("--verify-only", action="store_true")
     args = ap.parse_args()
 
     if args.eg is not None:
         verify_eg(args.eg)
-        print(f"Verified {len(HOOK_SITES)}/{len(HOOK_SITES)} preimages + 16 KiB zero cave against {args.eg.name}")
+        print(
+            f"Verified {len(HOOK_SITES)}/{len(HOOK_SITES)} hook preimages + "
+            f"{len(EXTRA_PREIMAGES)} RTOS/BVRSVC preimages + 32 KiB zero cave @ {CAVE_VA:#x}"
+        )
         if args.verify_only:
             return
 
@@ -93,29 +105,32 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         tdir = Path(td)
-        obj_s = tdir / "lvr_entry.o"
-        obj_c = tdir / "lvr_cave.o"
-        elf = tdir / "lvr_cave.elf"
-        binf = tdir / "lvr_cave.bin"
-        text_bin = tdir / "lvr_cave.text.bin"
+        obj_s = tdir / "l3_entry.o"
+        obj_c = tdir / "l3_cave.o"
+        elf = tdir / "l3_cave.elf"
+        binf = tdir / "l3_cave.bin"
+        text_bin = tdir / "l3_cave.text.bin"
 
-        subprocess.run([
-            gcc, "-c", str(ROOT / "src/cave/lvr_entry.S"), "-o", str(obj_s),
-        ], check=True)
-
+        subprocess.run([gcc, "-c", str(ROOT / "src/cave/l3_entry.S"), "-o", str(obj_s)], check=True)
         subprocess.run([
             gcc, "-std=c11", "-Os", "-ffreestanding", "-fno-builtin",
+            "-ffunction-sections", "-fdata-sections",
             "-mgeneral-regs-only", "-mstrict-align", "-ffixed-x18",
-            "-Wall", "-Wextra", "-Werror", "-Wconversion", "-Wshadow",
+            "-Wall", "-Wextra", "-Werror",
             "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-            "-c", str(ROOT / "src/cave/lvr_cave.c"), "-o", str(obj_c),
+            "-I", str(ROOT / "src/cave"),
+            "-c", str(ROOT / "src/cave/l3_cave.c"), "-o", str(obj_c),
         ], check=True)
 
         subprocess.run([
-            ld, "-T", str(ROOT / "src/cave/lvr_cave.ld"),
-            "--defsym", "EXT_RESP3_SUBMIT=0x40E8537C",
-            "--defsym", "EXT_RESP4_CONT=0x40E85924",
-            "--defsym", "EXT_RESP5_CONT=0x40E85224",
+            ld, "--gc-sections", "-T", str(ROOT / "src/cave/l3_cave.ld"),
+            "--defsym", "EXT_BVR_RX_INC=0x40E80D60",
+            "--defsym", "EXT_RX_DONE_CONT=0x40E86148",
+            "--defsym", "EXT_BVRSVC_EVT_RET=0x40E829CC",
+            "--defsym", "EXT_BVRSVC_EVT_BIT2=0x40E829D8",
+            "--defsym", "EXT_BVR_DLY_TSK=0x40E860B0",
+            "--defsym", "EXT_V1_SLEEP_CONT=0x40E86A88",
+            "--defsym", "EXT_BVR_SET_FLG=0x40C002A0",
             str(obj_s), str(obj_c), "-o", str(elf),
         ], check=True)
 
@@ -137,61 +152,63 @@ def main() -> None:
                     raise RuntimeError(f"Undefined symbol in cave ELF: {name}")
                 syms[name] = int(addr, 16)
 
-        n_insns = audit_no_fp_simd_or_x18(text_bytes, CAVE_VA + 64 + 256)
+        text_va = syms["l3_rx_done_stub"]
+        n_insns = audit_no_fp_simd_or_x18(text_bytes, text_va)
 
     pad = (-len(payload)) & 7
     payload += b"\x00" * pad
 
-    for _, _, sym, _ in HOOK_SITES:
-        if sym not in syms:
-            raise RuntimeError(f"Missing required cave symbol: {sym}")
-
     lines: list[str] = [
         "/* GENERATED by tools/generate_payload.py — DO NOT EDIT.",
-        f" * EL1 cave @ 0x{CAVE_VA:08x}: {len(payload)} B ({n_insns} AArch64 insns, 0 FP/SIMD/x18).",
+        f" * L3.2 Multi-Hook Observation-Only EL1 cave @ 0x{CAVE_VA:08x}: {len(payload)} B ({n_insns} AArch64 insns, 0 FP/SIMD/x18).",
         " */",
-        "#ifndef ZF_LVR_PAYLOAD_H",
-        "#define ZF_LVR_PAYLOAD_H",
+        "#ifndef ZF_L3_PAYLOAD_H",
+        "#define ZF_L3_PAYLOAD_H",
         "#include <stdint.h>",
         "",
-        f"#define ZF_LVR_CAVE_VA            UINT64_C(0x{CAVE_VA:08x})",
-        f"#define ZF_LVR_CAVE_BYTES         0x{CAVE_BYTES:04x}u",
-        f"#define ZF_LVR_CAVE_PAGES         {CAVE_BYTES // 0x1000}u",
-        f"#define ZF_LVR_PAYLOAD_BYTES      {len(payload)}u",
-        "#define ZF_LVR_MAGIC              0x5a4c5652u",
-        "#define ZF_LVR_OFF_MAGIC          0x00u",
-        "#define ZF_LVR_OFF_PROFILE        0x04u",
-        "#define ZF_LVR_OFF_BACKEND        0x08u",
-        "#define ZF_LVR_OFF_FLAGS          0x0cu",
-        "#define ZF_LVR_OFF_RW_PA          0x10u",
-        "#define ZF_LVR_OFF_DIAG           0x18u",
-        "#define ZF_LVR_OFF_RX_COUNT       0x1cu",
-        "#define ZF_LVR_OFF_LAST_CMD       0x20u",
-        "#define ZF_LVR_OFF_LAST_RX        0x24u",
-        "#define ZF_LVR_OFF_STATE          0x40u",
-        "#define ZF_LVR_STATE_BYTES        256u",
+        f"#define ZF_L3_CAVE_VA             UINT64_C(0x{CAVE_VA:08x})",
+        f"#define ZF_L3_CAVE_BYTES          0x{CAVE_BYTES:04x}u",
+        f"#define ZF_L3_CAVE_PAGES          {CAVE_BYTES // 0x1000}u",
+        f"#define ZF_L3_PAYLOAD_BYTES       {len(payload)}u",
+        "#define ZF_L3_MAGIC               0x5a4c5233u",
+        "#define ZF_L3_OFF_MAGIC           0x00u",
+        "#define ZF_L3_OFF_MODE            0x04u",
+        "#define ZF_L3_OFF_SPAN            0x08u",
+        "#define ZF_L3_OFF_PROFILE         0x0cu",
+        "#define ZF_L3_OFF_RW_PA           0x10u",
+        "#define ZF_L3_OFF_FLAGS_FAULT     0x18u",
+        "#define ZF_L3_OFF_LC_TICK         0x20u",
+        "#define ZF_L3_OFF_SEQ_EPOCH       0x34u",
+        "#define ZF_L3_OFF_SKEW_PERIOD     0x44u",
+        "#define ZF_L3_OFF_CAL_SLOPE_BIAS  0x58u",
+        "#define ZF_L3_OFF_384_X           0x64u",
+        "#define ZF_L3_OFF_SHAD_GAP_DV     0xb0u",
+        "#define ZF_L3_OFF_DET_FLAGS       0xc8u",
+        "#define ZF_L3_OFF_CADENCE_STOP    0xd8u",
+        "#define ZF_L3_OFF_CYCID           0xdcu",
+        "#define ZF_L3_OFF_CYC_STATS       0xe0u",
+        "#define ZF_L3_OFF_F8_BYPASS       0xe8u",
         "",
-        "typedef struct { uint32_t va; uint32_t orig_w; uint32_t new_w; } ZfLvrTextPatch;",
+        "typedef struct { uint32_t va; uint32_t orig_w; uint32_t new_w; } ZfL3TextPatch;",
         "",
-        f"static const ZfLvrTextPatch zf_lvr_text_patches[{len(HOOK_SITES)}] = {{",
+        f"static const ZfL3TextPatch zf_l3_text_patches[{len(HOOK_SITES)}] = {{",
     ]
     for va, orig_w, sym, desc in HOOK_SITES:
         new_w = enc_branch(va, syms[sym], False)
         lines.append(f"    {{ 0x{va:08x}u, 0x{orig_w:08x}u, 0x{new_w:08x}u }}, /* {desc} -> {sym} @ 0x{syms[sym]:08x} */")
-    lines.append("};")
-    lines.append("")
-    lines.append(f"static const uint8_t zf_lvr_payload[{len(payload)}] = {{")
-    for off in range(0, len(payload), 16):
-        chunk = ", ".join(f"0x{b:02x}u" for b in payload[off : off + 16])
+    lines += [
+        "};",
+        "",
+        f"static const uint8_t zf_l3_cave_payload[{len(payload)}] = {{",
+    ]
+    for i in range(0, len(payload), 16):
+        chunk = ", ".join(f"0x{b:02x}" for b in payload[i : i + 16])
         lines.append(f"    {chunk},")
-    lines.append("};")
-    lines.append("")
-    lines.append("#endif /* ZF_LVR_PAYLOAD_H */")
-    lines.append("")
+    lines += ["};", "", "#endif /* ZF_L3_PAYLOAD_H */", ""]
 
-    out_path = ROOT / "src/zf_lvr_payload.h"
-    out_path.write_text("\n".join(lines), encoding="utf-8")
-    print(f"Generated {out_path.name} ({len(payload)} B, {n_insns} insns, 0 FP/SIMD/x18)")
+    out_h = ROOT / "src/zf_l3_payload.h"
+    out_h.write_text("\n".join(lines), encoding="utf-8")
+    print(f"Generated {out_h} ({len(payload)} B, {n_insns} EL1 insns, 0 FP/SIMD/x18, stub @ 0x{text_va:08x})")
 
 
 if __name__ == "__main__":

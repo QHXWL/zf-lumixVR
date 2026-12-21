@@ -1,6 +1,6 @@
 # Notice
 
-zf-lumixVR (module file `zf-lumix-vr.wlm`, module id `zf-lumix-vr`) — Copyright (C) 2026 QHXWL.
+zf-lumixVR (`v0.4.0` / L3.2 module file `zf-range-l3.wlm`, module id `zf-range-l3`) — Copyright (C) 2026 QHXWL.
 
 Licensed under Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
 (CC BY-NC-SA 4.0, unmodified text in `LICENSE`), with the additional commercial photography
@@ -14,13 +14,15 @@ No rights to Nikon or Panasonic firmware, trademarks, or third-party materials a
 project is not affiliated with or endorsed by Nikon Corporation, Panasonic Holdings Corporation,
 or by the Fenestra authors, and the Fenestra authors have not reviewed this module. "Nikon" and
 "Zf" are used only to describe compatibility; "Panasonic" and "Lumix" are referenced only to
-describe the adaptive stabilization principles that inspired this clean-room supervisory
+describe the adaptive stabilization principles that inspired this clean-room shadow supervisory
 implementation (it is not a 1:1 port).
 
 The repository contains no Nikon or Panasonic firmware, decrypted or modified firmware images,
 extracted modules, or vendor resources. The four-byte instruction words in `src/` and
 `tools/generate_payload.py` are the minimum needed to check that each preflight and hook site holds
-the expected C 3.01 instruction before it is changed. Users supply their own camera and firmware.
+the expected C 3.01 instruction before it is changed. The PNG benchmark graphs under
+`docs/images/` are procedurally generated clean-room illustrations from host simulation results.
+Users supply their own camera and firmware.
 
 The software is provided without warranty, as stated in `LICENSE`. Firmware modules
 can cause data loss, card corruption, or camera malfunction; a successful test on one camera is

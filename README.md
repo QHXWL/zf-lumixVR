@@ -1,157 +1,152 @@
 <p align="right"><b>English</b> | <a href="README.zh-CN.md">简体中文</a></p>
 
-# zf-lumixVR — Video-Oriented Movie Sport Mechanical IBIS Envelope for Non-VR Lenses on the Nikon Zf
+# zf-lumixVR (`v0.4.0` — L3.2 Multi-Hook `zf-range-l3.wlm`)
 
-A standalone [Fenestra](https://github.com/WonderLantern/Fenestra) `.wlm` module for the **Nikon Zf, firmware C 3.01** (module file `zf-lumix-vr.wlm`, module id `zf-lumix-vr`) that replaces **Movie Sport** mechanical sensor stabilization on **Non-VR lenses** with a video-oriented supervisory gain envelope and `BVR9` base-mode selector — without modifying `BVR9` MCU flash, hardware clock frequencies, VCM structural notch filters, or inner coil servo loops.
-
-| Profile (menu **Lumix Video VR**) | Behavior in Movie Sport (Non-VR lenses only) |
-|---|---|
-| `Off (Stock Sport)` | Unpatches all four hooks, clears cave activation magic, resyncs stock `D2`, and leaves stock Movie Sport (`1.40 Hz` cutoff, `25%` knee) untouched |
-| `Video Normal (BIS Mov)` (default) | `480 ms` monotonic soft-entry (`85% -> 100%`, zero dip), stepped resting pole (`0.466 -> 0.233 Hz` across `140..200 mm`), `60%` proportional stroke-centering knee (`960`), `70%` / `48 ms` anti-snap end-stop cushion (`-2 / +1` slew to `940`), and bumpless `-1 / 8 ms` slewed pan follow (`900`) |
-| `Active I.S. (Walk)` | Fine resting pole (`0.758 -> 0.466 -> 0.233 Hz` across `14..29+ mm`), stronger `60%` stroke-centering pull (`930` X/Y, `940` Roll), `2x` faster pan entry slew (`-2 / 8 ms`), and timed-crossing (`160..1064 ms`, `2.0 s` hold) amplitude-qualified walking detection (`960 -> 900` across `50..70 mm`) |
-| `Boost I.S. (Hold Env)` | `0.214 Hz` stock-MCU resting pole floor (`m = 255`, `93.8%` knee, `140..240 mm` telephoto taper to `0.233 Hz`), unified `110`-count slow-pan recognition, early whip-pan cliff prediction, and two-speed (`-1 / 16 ms` gentle, `-1 / 8 ms` strong) pan release |
-
-| Base Mode | Underlying `BVR9` resting pole & velocity-gain knee |
-|---|---|
-| `Normal 0.60Hz + 42Hz Env` | Mode `0x01` (`0.602 Hz` X/Y resting cutoff, `75.0%` velocity-gain knee) + independent per-axis `D2` weights & `42 Hz` `f_eff(t)` |
-| `Active 1.01Hz + 42Hz Env` | Mode `0x02` (`1.011 Hz` X/Y resting cutoff, `50.0%` velocity-gain knee) + independent per-axis `D2` weights & `42 Hz` `f_eff(t)` |
-| `Direct 0x0F + 42Hz Env` (default) | Profile-specific focal-adaptive `0x0F` scalar: `m = 215..252` (`0.466 -> 0.233 Hz` across `140..200 mm`) in Video Normal, `m = 168..252` (`0.758 -> 0.466 -> 0.233 Hz` across `14..29+ mm`) in Active I.S., and `m = 255..252` (`0.214 -> 0.233 Hz` across `140..240 mm`) in Boost I.S., with staged anti-cliff `m` slewing & rate-limited `C^0`-continuous `D0`/`D2` per-axis weights |
+Multi-hook, **observation-only** video IBIS telemetry and Lumix-inspired Shadow R6 stabilization module for the **Nikon Zf (firmware C 3.01)** running [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra).
 
 > [!WARNING]
-> Firmware modules run with full privileges inside the camera firmware. A fault can freeze or
-> crash the camera, corrupt a memory card, or require removing the battery. You use it at your
-> own risk; see [Disclaimer](#disclaimer).
+> Firmware modules run with full system privileges and patch live firmware code in memory. Bugs or unexpected firmware states can freeze or crash the camera, corrupt a memory card, or require removing the battery to recover. Read the [Disclaimer](#disclaimer) before using this module.
+
+> [!NOTE]
+> **Strictly observation-only (`0` live actuator writes) in `v0.4.0` (`zf-range-l3.wlm`):** `v0.4.0` runs the 3-stage Lumix-inspired supervisory controller and Nikon-envelope R6 shadow planner purely in parallel with the stock IBIS telemetry stream. It **never** sends live actuator positioning commands (`D7`), so physical sensor stabilization remains 100% stock Nikon behavior. Earlier `v0.1.0–v0.3.0` releases (`zf-lumix-vr.wlm`, `D2 0x0F` gain-envelope series) remain available in [Releases](../../releases).
 
 ## Features
 
-- **Strictly Non-VR Lens Movie Sport Only**: Every hook enforces the same fail-closed predicate — active **only** when the camera is in **Movie mode**, resolved active VR is **Sport**, both optical-VR capability bits are zero, and a confirmed **Non-VR lens** (populated non-VR Z-mount or FTZ CPU lens, or explicit non-CPU manual/cinema lens) is attached. Photo Normal, Photo Sport, Video Normal, Video VR Off, and any optical-VR Z/FTZ lens remain **100% stock**.
-- **Profile-Matched Focal Resting Poles & Slewed Per-Axis `D2` Velocity Weights**: Uses dual clean-room stepped (Video Normal / Boost) and fine (Active I.S.) cutoff curves to invert stock `BVR9`'s `0x0002A366` law (`0.466 -> 0.233 Hz` across `140..200 mm` in Video Normal, `0.758 -> 0.233 Hz` across `14..29+ mm` in Active I.S., `0.214 -> 0.233 Hz` in Boost I.S.), slews independent 8-bit X/Y (`<= 16` counts/update) and 4-bit Roll (`TXslot[10]`, including Roll-only refresh triggers) `D2` weights via hardware-safe `cmd 18` refreshes (`48/72 ms`), and fuses `BVR9`'s live `1 kHz` raw-gyro motion state (`RXslot+0x10/+0x28/+0x40 & 0x0F`) with deconvolved `125.0 Hz` (`8.000 ms`) Hall telemetry.
-- **Three Selectable Supervisory Envelopes**: Switch on-camera between `Video Normal (BIS Mov)`, `Active I.S. (Walk)`, `Boost I.S. (Hold Env)`, and `Off (Stock Sport)` without rebooting (zooming adjusts `Base` continuously without resetting controller state).
-- **Per-Axis Focus-Point VR Pan Taper & Bidirectional Continuous Slew**: Optional independent `(dx, dy)` tapering of off-center Focus-Point VR AF-box offsets during video pans, with `PowOn`-independent symmetric per-axis slew (`<= 2.29%` per frame both into pans and back to `100%`) synchronized across both `D0` and `D2` frames.
-- **Readback-Verified Reversibility**: Selecting `Off (Stock Sport)` or stopping Fenestra clears and readback-verifies the cave activation magic first, restores and readback-verifies all four patched `.text` instructions before releasing ownership, invalidates `BVRSVC` command deduplication flags, and emits a stock `cmd 18` resync when cached.
+- **125 Hz / 250 Hz Multi-Hook Telemetry (`H1` + `H2` + `H3`)**: Uses an unused `BVRSVC` event flag bit with a μITRON cyclic timer (`8 ms / 125 Hz` default, `4 ms / 250 Hz` fast, or `Stock 24 ms`) to sample 8 kHz integrated gyroscope deltas, live dynamic travel spans, Hall sensor coordinates, accelerometer/orientation state, recording state, and unified CPU + Non-CPU lens focal length directly from the stock `D0` receive slot — with **zero** steady-state `F1`/`F2` RAM-read stalls.
+- **Lumix-Inspired Shadow R6 Controller**: Clean-room 3-stage video IBIS supervisory model implementing Normal IS, Active IS, Boost IS, and **Auto (Lumix)** automatic detection (walking gait, tripod & thermal bias tracking, intentional pan / fast-pan release, portrait/landscape orientation handling, and `<= 80 mm` focal-length gating).
+- **Nikon Mechanical Envelope Guard**: Enforces the Nikon Zf coupled octagonal XY travel envelope (`|X| <= L`, `|Y| <= L`, `|X| + |Y| <= 1.414 L`), translation-dependent roll limit, and 3-actuator coordinate clamp with smooth trajectory recovery and zero immediate reversals.
+- **Fail-Closed Lifecycle & Verbatim Teardown**: Boots in `Off` (zero EL1 hooks installed) on every camera power cycle. Switching back to `Off` stops and deletes the cyclic timer, waits for drain, clears and readback-verifies cave magic, and restores and readback-verifies all three stock instruction words verbatim.
 
-## Lumix-Inspired Design (Not a 1:1 Port)
+## How Close Is It to Real Lumix Video Stabilization?
 
-> [!NOTE]
-> **In short:** `zf-lumixVR` is based on the same video stabilization principles as Lumix — adaptive panning, progressive recentering, end-stop cushioning, and walking compensation — recreated within Nikon's existing IBIS system. Because the underlying hardware and inner control loops are different, it will not behave identically; the goal is to get as close as possible to a Lumix-style video stabilization feel without modifying Nikon's `BVR9` MCU firmware.
+Broadly, the shadow controller reproduces the adaptive stabilization behavior of Lumix video IBIS — changing its response according to handheld shake, walking gait, tripod stillness, intentional panning, and proximity to mechanical travel limits — while respecting Nikon's original coupled mechanical travel envelope and 125 µs receiver dynamics. It is a **Lumix-inspired clean-room implementation**, not a 1:1 firmware port.
 
-Lumix video stabilization uses adaptive control that changes its response depending on camera movement, intentional panning, and how close the sensor is to its mechanical travel limits. `zf-lumixVR` recreates that behavior using an original clean-room supervisory algorithm while retaining Nikon's original mechanical stabilization hardware and inner `8 kHz` VCM control loop. The primary architectural difference is that Lumix adjusts its multi-stage integrator filters directly, whereas `zf-lumixVR` drives Nikon's existing `BVR9` stabilization through base-mode selection (`0x0F` / `0x01` / `0x02`) and dynamic per-axis / effective-focal gain adjustment. Accordingly, this module is a **Lumix-inspired supervisory implementation rather than a 1:1 port**.
+Across **5,000 synthetic motion sequences** (`14–200 mm`, 50,000 total causal replays covering **1.2 billion** simulated 125 µs mechanical receiver ticks), `v0.4.0` (`L3.2`) reduces mean XY tracking error relative to the **Real Lumix** line from **18.410%** (Stock Nikon Zf Sport model, `r = 0.163`) and **16.166%** (`zf-lumixVR v0.3.0`, `r = 0.181`) down to **0.566%** at the default `8 ms` (`125 Hz`) cadence (`r = 0.996`, **32.5× closer**) and **0.342%** at `4 ms` (`250 Hz`, `r = 0.998`, **53.8× closer**):
 
-## Control-System Scope & Limitations
+![Causal Tracking Error vs. Real Lumix Line and Focal-Length Scaling](docs/images/rms-progression.png)
 
-`zf-lumixVR` operates strictly through `BVRSVC`'s existing `SIO inst7` supervisory packet fields (`D2`/`D3` mode & 5-axis weights, `D0` `f_eff(t)` & Focus-Point offsets, and `RXslot` telemetry) without modifying `BVR9` MCU firmware:
+### Simulated Sensor Trajectory Overlays (`50 mm`)
 
-- **Stock-MCU Pole Floor & Filter Order**: Without modifying `BVR9` MCU firmware, `BVR9` runs its native 1-stage (`6 dB/oct`) `8 kHz` leaky integrator (`0x24527`), whose lowest resting X/Y cutoff at maximum `0x0F` scalar `m = 255` is **`0.214 Hz`** (`k = 11`, $\tau = 0.745\text{ s}$ — `6.55x` longer than stock Sport's `1.400 Hz`, though higher than a `0.019 Hz` 3-stage `18 dB/oct` native cascade).
-- **Roll Resting Pole**: In stock `BVR9` factory tables, Roll's resting cutoff has zero `m`-slope and remains fixed at `1.400 Hz` (`k = 72`), though Roll pan velocity weight (`TXslot[10]`) is modulated during active Roll pans.
+The three real corpus waveforms below overlay the **Real Lumix** curve (solid green), **`zf-range-l3` L3.2 Default `8 ms` causal receiver** (dashed blue), and **Stock Nikon Zf Sport `m=64` model** (dotted red) across Normal pan, Active walking, and Boost stationary hold:
+
+![Simulated Sensor Trajectory Overlay: Real Lumix vs. zf-range-l3 vs. Stock Zf Sport](docs/images/trajectory-overlay.png)
+
+### Per-Mode Correlation to Real Lumix & Safety Invariants
+
+![Per-Mode Similarity to Real Lumix and Mechanical Safety Verification](docs/images/mode-and-safety.png)
+
+| Pipeline (100% Causal 125 µs Receiver) | All Mean % | Normal % | Active % | Boost % | Pearson `r` | `14 mm` | `24 mm` | `50 mm` | `135 mm` | `200 mm` | Outside Ticks | Reversals | Live `D7` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Real Lumix (target baseline)** | **0.000** | **0.000** | **0.000** | **0.000** | **1.0000** | **0.000** | **0.000** | **0.000** | **0.000** | **0.000** | — | — | — |
+| Stock Nikon Zf Sport (`m=64` model) | 18.410 | 18.880 | 17.763 | 18.587 | 0.1626 | 8.363 | 11.484 | 16.811 | 25.727 | 29.665 | — | — | — |
+| `zf-lumixVR v0.3.0` (`D2 0x0F`) | 16.166 | 16.362 | 15.405 | 16.731 | 0.1810 | 5.803 | 8.344 | 13.225 | 23.586 | 29.871 | — | — | — |
+| L3.1.1 Single-Hook (`24 ms`, `F1`/`F2`) | 1.981 | 1.595 | 2.383 | 1.965 | 0.9407 | 0.254 | 0.516 | 1.200 | 3.233 | 4.700 | 0 | 0 | 0 |
+| L3.2 Stock Cadence (`24 ms`, live `D0`) | 1.445 | 1.152 | 1.757 | 1.425 | 0.9733 | 0.174 | 0.362 | 0.870 | 2.359 | 3.460 | 0 | 0 | 0 |
+| **L3.2 Default (`8 ms / 125 Hz`)** | **0.566** | **0.462** | **0.654** | **0.581** | **0.9955** | **0.079** | **0.153** | **0.348** | **0.910** | **1.340** | **0** | **0** | **0** |
+| **L3.2 Fast (`4 ms / 250 Hz`)** | **0.342** | **0.287** | **0.366** | **0.372** | **0.9984** | **0.046** | **0.089** | **0.203** | **0.538** | **0.834** | **0** | **0** | **0** |
+| **L3.2 Auto (`8 ms`, 5,000 warm cases)** | **0.532** | — | — | — | **0.9813** | **0.099** | **0.206** | **0.472** | **0.657** | **1.228** | **0** | **0** | **0** |
+
+Full benchmark breakdowns (including 60-run 6.0-second dynamic transition tests, 98,000-segment 3-axis Roll guard verification, and fractional callback timing tests) are documented in [docs/architecture-and-benchmarks.md](docs/architecture-and-benchmarks.md).
 
 ## Requirements
 
-- Nikon Zf with firmware **C 3.01**.
-- Fenestra from [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra), version `v0.1.0-2-g67ca45f` (commit `67ca45f`), target `zf-c301`.
-- An exFAT memory card with the `FENESTRA` folder Fenestra uses.
-
-Before modifying memory, the module preflight-reads all four `BVRSVC` `.text` hook words and only proceeds if every site matches the expected C 3.01 instruction. On any mismatch, it reports a diagnostic error code on its status row and leaves the camera untouched.
+- **Nikon Zf** running firmware **C 3.01**.
+- **Fenestra** from [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra), version `v0.1.0-2-g67ca45f` (commit `67ca45f`), target `zf-c301`.
+- An exFAT memory card with the `FENESTRA` folder that Fenestra uses.
 
 ## Install
 
-1. Download `zf-lumix-vr.wlm` from the [Releases](../../releases) page (or build it below).
-2. Copy **only** `zf-lumix-vr.wlm` into `FENESTRA/zf-lumix-vr.wlm` on your exFAT memory card (do not copy `module.json`).
-   On macOS, copy without extended attributes and remove AppleDouble `._*` sidecar files:
-   ```sh
-   COPYFILE_DISABLE=1 cp -X zf-lumix-vr.wlm "/Volumes/<CARD>/FENESTRA/zf-lumix-vr.wlm"
-   find "/Volumes/<CARD>/FENESTRA" -name '._*' -delete
-   ```
-3. Enable `zf-lumix-vr` in Fenestra, activate Fenestra, switch the Zf photo/video selector to **Movie**, set **Vibration reduction** to **Sport** with a Non-VR lens mounted, and select your desired profile under **Lumix Video VR**.
+1. Download `zf-range-l3.wlm` from the [Releases](../../releases) page.
+2. Copy it into the `FENESTRA` folder on your memory card (`FENESTRA/zf-range-l3.wlm`).
 
-To disable the module completely on the card, rename it to `zf-lumix-vr.wlm.disabled` or disable it in Fenestra's module manager.
+On macOS, strip extended attributes and remove AppleDouble `._*` sidecar files so Fenestra's module directory scanner does not encounter stray metadata entries:
+
+```sh
+COPYFILE_DISABLE=1 cp -X zf-range-l3.wlm /Volumes/<CARD>/FENESTRA/zf-range-l3.wlm
+find /Volumes/<CARD>/FENESTRA -name '._*' -delete
+```
 
 ## Menu
 
-Open the Fenestra menu and select **Lumix Video VR** (all camera menu text is in English and restricted to CJK-font-safe characters):
+Open the Fenestra menu on the camera and select **`Zf Range L3.2`** (`Multi-hook 125Hz telemetry and Shadow R6`). All on-camera UI strings are ASCII English and verified CJK-font-safe.
 
-- **Profile**: `Off (Stock Sport)` / `Video Normal (BIS Mov)` / `Active I.S. (Walk)` / `Boost I.S. (Hold Env)`
-- **Base Mode**: `Normal 0.60Hz + 42Hz Env` / `Active 1.01Hz + 42Hz Env` / `Direct 0x0F + 42Hz Env`
-- **Focus-Pt Pan Taper**: `Off` / `On`
-- **Status**: Shows arming/restoration status (or `Err sN rM` on preflight/service error); when armed, selecting Status refreshes live supervisory gain percentage (`G`), requested mode code (`R`), and last confirmed `D2`/`D3` mode code (`C`).
+| Control | Options | Description |
+|---|---|---|
+| **Mode** | `Off` (default), `Cal RX Passive`, `Full L3.2 Shadow R6` | Always starts in `Off` (no hooks installed) on every boot; no `.sel` file is persisted so the module remains fail-closed. |
+| **Shadow Span** | `2000 cnt`, `4000 cnt`, `8000 cnt`, `12000 cnt`, `19200 full` | Upper XY count cap applied to the shadow R6 planner. |
+| **Profile** | `Normal`, `Active`, `Boost`, `Auto (Lumix)` | Selects a fixed Lumix-inspired pole profile or automatic mode switching. |
+| **Cadence** | `8 ms (125Hz)` (default), `4 ms (250Hz)`, `Stock (24ms)` | Controls the `H1` μITRON cyclic `D0` poll rate. |
+| **Status** | Read-only live readout | Displays `Off stock OK` when disarmed, or live telemetry (`OBS LC`, fault flags, tick/sequence counters, cyclic stats, shadow gap, `Z` zero-`F1`/`F2` indicator, and active detector flags `W`/`T`/`P`/`F`/`C`/`R`). |
 
-User selections persist across power cycles in `/FENESTRA/zlvr.sel` (`zf-lumix-vr p=<0..3> b=<0..2> f=<0..1>`).
+## How It Works
 
-## How it works
+When armed in `Cal RX Passive` or `Full L3.2 Shadow R6`, the EL0 module verifies all preflight instruction words and the 32 KiB zeroed RX cave (`0x412D8000–0x412DFFFF`), uploads the freestanding AArch64 EL1 payload (`0` FP/SIMD/`x18` instructions), installs three single-instruction branch hooks (`0x40E829C8`, `0x40E86144`, `0x40E86A84`), and publishes the cave magic word. When switched back to `Off`, the module stops and deletes the cyclic timer, waits for drain, clears magic, and restores all three stock instructions verbatim with readback checks.
 
-At activation, the module preflight-checks four stock C 3.01 `BVRSVC` instruction words, uploads a freestanding `9,128 B` integer-only EL1 supervisory payload into unused DRAM-backed RX cave `0x412D0000..0x412D3FFF` (`16 KiB`), verifies two consecutive `BVRSVC` idle passes, and installs four single-instruction `B` trampolines (`0x40E81D40`, `0x40E8464C`, `0x40E85920`, `0x40E85220`) with readback verification prior to publishing the cave activation magic. All four hooks run synchronously on the single `BVRSVC` task and have zero address overlap with [zf-topscreen](https://github.com/QHXWL/zf-topscreen), [zf-burst-precapture](https://github.com/QHXWL/zf-burst-precapture), and [zf-crop](https://github.com/QHXWL/zf-crop). See [docs/lumix-video-vr.md](docs/lumix-video-vr.md) for architecture details and address tables.
+See [docs/architecture-and-benchmarks.md](docs/architecture-and-benchmarks.md) for hook sites, memory layout, coexistence details, and full test data.
 
 ## Build & Host Tests
 
-1. Verify stock C 3.01 preimages and cave bytes against your own decrypted EG image:
-   ```sh
-   python3 tools/generate_payload.py --eg /path/to/zf-c301.eg.bin --verify-only
-   ```
-   `--eg` takes a decrypted Zf C 3.01 EG payload that you extracted from your own firmware; no Nikon firmware is included here.
+### 1. Verify preimages and regenerate the EL1 payload
 
-2. Build `zf-lumix-vr.wlm` against a local `WonderLantern/Fenestra` (`67ca45f`) checkout (compiles with `-ffixed-x18` and enforces mandatory Capstone `0` FP/SIMD/`x18` checks across both EL1 and EL0):
-   ```sh
-   python3 tools/build_wlm.py --fenestra /path/to/Fenestra --output-dir build
-   ```
-   Or build directly through Fenestra's SDK builder inside a `Fenestra` checkout (passing `-ffixed-x18` via a compiler wrapper or `tools/build_wlm.py`):
-   ```sh
-   mkdir -p /path/to/Fenestra/modules/zf-lumix-vr
-   cp src/zf_lumix_vr.c src/zf_lvr_payload.h src/zf_sel.h /path/to/Fenestra/modules/zf-lumix-vr/
-   python3 /path/to/Fenestra/host/build_sdk_module.py \
-     /path/to/Fenestra/modules/zf-lumix-vr/zf_lumix_vr.c \
-     --id zf-lumix-vr --target zf-c301 --optimize s --output-dir build
-   ```
+`--eg` takes a decrypted Zf C 3.01 EG payload that you extracted from your own firmware; no Nikon firmware is included here.
 
-3. Run standalone host unit, `200,000`-iteration fuzz, closed-loop `8 kHz` / `1 kHz` mechanical plant, and EL0 fault-injection lifecycle tests (no camera or emulator required):
-   ```sh
-   mkdir -p build
-   cc -std=c11 -Wall -Wextra -Werror -DZF_LVR_HOST \
-      -fsanitize=address,undefined -fno-sanitize-recover=all \
-      src/cave/lvr_cave.c tests/test_lumix_vr.c -o build/test_lumix_vr
-   ./build/test_lumix_vr
+```sh
+python3 tools/generate_payload.py --eg /path/to/zf-c301.eg.bin --verify-only
+python3 tools/generate_payload.py --eg /path/to/zf-c301.eg.bin
+```
 
-   cc -std=c11 -Wall -Wextra -Werror -DZF_LVR_HOST \
-      -fsanitize=address,undefined -fno-sanitize-recover=all \
-      src/cave/lvr_cave.c tests/test_closed_loop.c -lm -o build/test_closed_loop
-   ./build/test_closed_loop
+### 2. Build `zf-range-l3.wlm` against a local Fenestra checkout
 
-   cc -std=c11 -Wall -Wextra -Werror -I/path/to/Fenestra/include -Isrc \
-      -fsanitize=address,undefined -fno-sanitize-recover=all \
-      tests/test_lifecycle.c -o build/test_lifecycle
-   ./build/test_lifecycle
-   ```
+```sh
+python3 tools/build_wlm.py \
+  --fenestra /path/to/Fenestra \
+  --eg /path/to/zf-c301.eg.bin
+```
 
-## Test status
+Or using Fenestra's SDK builder directly after generating `src/zf_l3_payload.h`:
 
-| Verification | Status |
-|---|---|
-| Static C 3.01 preimage & `16 KiB` zero-cave verification (`4/4` sites) | Passed |
-| Mandatory Capstone EL1 + EL0 `0` FP/SIMD/`x18` instruction audit | Passed |
-| `.wlm` package preflight (`relocations = 0`, `entry_abi = 1`, `simd = false`, CJK-safe UI) | Passed |
-| Host EL1 unit, edge-case & `200,000`-iteration fuzz tests (`tests/test_lumix_vr.c`, ASan + UBSan) | Passed |
-| Host closed-loop `8 kHz` / `1 kHz` mechanical IBIS plant & 10-scenario anti-jerk suite (`tests/test_closed_loop.c`, ASan + UBSan) | Passed |
-| Host EL0 fault-injection & readback-restoration lifecycle tests (`tests/test_lifecycle.c`, ASan + UBSan) | Passed |
-| `zf-qemu` boot, Fenestra menu UI, live arming, `.sel` persistence & verbatim `Off` restoration | Passed |
-| Real Nikon Zf C 3.01 camera hardware (Fenestra activation, cold-DRAM preflight, menu UI & `ZLVR.SEL` persistence) | Verified on real Nikon Zf C 3.01 on prior release; `v0.3.0` on-camera video footage, multi-lens optical-VR exclusion & quantitative stability characterization not yet exhaustively tested |
+```sh
+mkdir -p /path/to/Fenestra/modules/zf-range-l3
+cp src/zf_range_l3.c src/zf_l3_payload.h /path/to/Fenestra/modules/zf-range-l3/
+cd /path/to/Fenestra
+python3 host/build_sdk_module.py modules/zf-range-l3/zf_range_l3.c \
+  --id zf-range-l3 --target zf-c301 --optimize s --output-dir build/zf-range-l3
+```
+
+### 3. Run host unit tests (no camera or emulator required)
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Isrc/cave tests/test_l3_cave.c -o /tmp/test_l3_cave && /tmp/test_l3_cave
+```
+
+### 4. Run optional Unicorn ARM64 3-hook binary verification
+
+```sh
+python3 tests/verify_unicorn_l3.py --eg /path/to/zf-c301.eg.bin
+```
+
+## Test Status
+
+| Verification layer | Status | Scope & Notes |
+|---|---|---|
+| Static pin & preimage check | **PASS** | 3/3 hook preimages + 4 RTOS/`BVRSVC` preimages + 32 KiB zero cave verified against stock C 3.01 EG. |
+| `.wlm` package & register audit | **PASS** | `33,464 B`, `relocations = 0`, `entry_abi = 1`, `48` CJK-safe UI strings, `5,202` EL1 + `2,222` EL0 insns, `0` FP/SIMD/`x18`. |
+| Host unit tests (ASan + UBSan) | **PASS** | 6/6 suites + 20,000-tick fuzz + 2,000 fast-`D0` replays clean under `-Wall -Wextra -Werror`. |
+| Causal 50,000-replay benchmark | **PASS** | `0.566%` (`8 ms`, `r = 0.9955`), `0.342%` (`4 ms`, `r = 0.9984`), `0` outside ticks, `0` reversals, `0` live `D7`. |
+| 3-axis Roll & timing edge suites | **PASS** | `98,000 / 98,000` randomized 3-axis segments (`1–25 ms`) clean; `0 ms` drift across jittered fractional callbacks. |
+| Unicorn ARM64 3-hook emulation | **PASS** | 4/4 binary suites covering unarmed passthrough, `H1` cyclic lifecycle/teardown, `H2` fast-`D0` + `POSTSERV` + Non-CPU focal, and `H3` `f8` bypass. |
+| `zf-qemu` full-system lifecycle | **PASS** | Armed `H1`+`H2`+`H3` (`cycid = 32`, `509` cyclic ticks, `525` `D0` callbacks, `1,052` `f8` bypasses), clean `Off` teardown to `cycid = 0`, `magic = 0`, verbatim restore. |
+| Real Nikon Zf C 3.01 hardware | **Not yet tested** | Physical-camera execution, real-world `D0` bus load at `125 Hz`/`250 Hz`, live Hall/gyro scaling, and real optical footage comparison have **not** been tested on hardware yet. |
 
 ## Disclaimer
 
-This is an unofficial, independent project. It is **not affiliated with, authorised, or endorsed
-by Nikon Corporation**, **Panasonic Holdings Corporation**, or by the Fenestra / WonderLantern
-authors. "Nikon" and "Zf" are trademarks of their owners and are used only to describe
-compatibility. "Panasonic" and "Lumix" are trademarks of their owners and are referenced only to
-describe the adaptive video stabilization concepts that inspired this clean-room supervisory
-implementation, not to claim functional equivalence or a 1:1 port.
+This is an unofficial, independent project. It is **not affiliated with, authorised, or endorsed by Nikon Corporation**, Panasonic Holdings Corporation, or by the Fenestra / WonderLantern authors. "Nikon" and "Zf" are trademarks of their owners and are used only to describe compatibility; "Panasonic" and "Lumix" are used only to describe the adaptive stabilization principles that inspired this clean-room implementation.
 
-This repository contains no Nikon or Panasonic firmware, no decrypted or modified firmware images,
-and no Nikon or Panasonic code; it contains only original source code, the minimal instruction
-words and addresses needed to verify the bound sites, and documentation. You must supply your own
-camera and firmware.
+This repository contains no Nikon or Panasonic firmware, no decrypted or modified firmware images, and no vendor code; it contains only original source code, the minimal instruction words and addresses needed to verify the bound sites, procedurally generated benchmark graphs under `docs/images/`, and documentation. You must supply your own camera and firmware.
 
-The software is provided **as is, without warranty of any kind**. Modifying camera firmware
-behaviour can void your warranty, damage data, or make the camera malfunction. You are solely
-responsible for any use. Do not use it on a camera you cannot afford to have fail.
+The software is provided **as is, without warranty of any kind**. Modifying camera firmware behaviour can void your warranty, damage data, or make the camera malfunction. You are solely responsible for any use. Do not use it on a camera you cannot afford to have fail.
 
 ## License
 
-Licensed under [CC BY-NC-SA 4.0](LICENSE) with the Fenestra Commercial Photography Permission in
-[EXCEPTIONS.md](EXCEPTIONS.md). See [NOTICE.md](NOTICE.md) for attributions and disclosures.
+Licensed under Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International ([LICENSE](LICENSE)), with the Fenestra Commercial Photography Permission ([EXCEPTIONS.md](EXCEPTIONS.md)). See [NOTICE.md](NOTICE.md) for attribution and third-party disclosures.

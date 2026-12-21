@@ -4,6 +4,8 @@
 *.bi
 *.wlm
 build/
+results/
 __pycache__/
+*.pyc
 .DS_Store
 ._*
