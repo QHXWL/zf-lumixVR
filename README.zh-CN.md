@@ -1,6 +1,6 @@
 <p align="right"><a href="README.md">English</a> | <b>简体中文</b></p>
 
-# zf-lumixVR（`v0.4.0` — L3.2 多钩子 `zf-range-l3.wlm`）
+# zf-lumixVR（`v0.4.0` — L3.2 多钩子 `zf-lumix-vr.wlm`）
 
 面向 **尼康 Zf（固件 C 3.01）** 与 [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra) 的多钩子、**纯观测模式**视频机身防抖（IBIS）遥测与类松下（Lumix 风格）Shadow R6 防抖模块。
 
@@ -8,7 +8,7 @@
 > 固件模块以最高系统权限运行，并会在内存中修补运行中的固件代码。任何缺陷或未预料的固件状态都可能导致相机死机、崩溃、存储卡数据损坏，或需要拔出电池恢复。使用前请先阅读[免责声明](#免责声明)。
 
 > [!NOTE]
-> **`v0.4.0`（`zf-range-l3.wlm`）为严格纯观测模式（`0` 次实时致动器写入）：** `v0.4.0` 仅在与原厂 IBIS 遥测流并行的影子路径中运行三阶类 Lumix 监管控制器及尼康行程包络 R6 规划器，**不会**向防抖微控制器下发任何实时位置控制命令（`D7`），相机的物理传感器防抖行为保持 100% 原厂状态。早期的 `v0.1.0–v0.3.0` 版本（`zf-lumix-vr.wlm`，`D2 0x0F` 增益包络系列）仍保留在 [Releases](../../releases) 中。
+> **`v0.4.0`（`zf-lumix-vr.wlm`）为严格纯观测模式（`0` 次实时致动器写入）：** `v0.4.0` 仅在与原厂 IBIS 遥测流并行的影子路径中运行三阶类 Lumix 监管控制器及尼康行程包络 R6 规划器，**不会**向防抖微控制器下发任何实时位置控制命令（`D7`），相机的物理传感器防抖行为保持 100% 原厂状态。早期的 `v0.1.0–v0.3.0` 版本（`D2 0x0F` 增益包络系列）仍保留在 [Releases](../../releases) 中。
 
 ## 功能特性
 
@@ -27,9 +27,9 @@
 
 ### 仿真传感器轨迹叠加对比（`50 mm`）
 
-下方三组真实测试库波形叠加展示了 **Real Lumix**（绿色实线）、**`zf-range-l3` L3.2 默认 `8 ms` 因果接收器**（蓝色虚线）与 **原厂尼康 Zf Sport `m=64` 模型**（红色点线）在普通摇摄、步行与静止锁定场景下的传感器位置轨迹：
+下方三组真实测试库波形叠加展示了 **Real Lumix**（绿色实线）、**`zf-lumix-vr` v0.4.0（L3.2 默认 `8 ms` 因果接收器）**（蓝色虚线）与 **原厂尼康 Zf Sport `m=64` 模型**（红色点线）在普通摇摄、步行与静止锁定场景下的传感器位置轨迹：
 
-![仿真传感器轨迹叠加：Real Lumix vs. zf-range-l3 vs. 原厂 Zf Sport](docs/images/trajectory-overlay.png)
+![仿真传感器轨迹叠加：Real Lumix vs. zf-lumix-vr vs. 原厂 Zf Sport](docs/images/trajectory-overlay.png)
 
 ### 分模式 Real Lumix 相关性与机械安全不变量
 
@@ -56,19 +56,19 @@
 
 ## 安装
 
-1. 从 [Releases](../../releases) 页面下载 `zf-range-l3.wlm`。
-2. 将其复制到存储卡的 `FENESTRA` 目录（`FENESTRA/zf-range-l3.wlm`）。
+1. 从 [Releases](../../releases) 页面下载 `zf-lumix-vr.wlm`。
+2. 将其复制到存储卡的 `FENESTRA` 目录（`FENESTRA/zf-lumix-vr.wlm`）。
 
 在 macOS 上请去除扩展属性并删除 AppleDouble `._*` 附带文件，以避免 Fenestra 扫描模块目录时遇到异常元数据条目：
 
 ```sh
-COPYFILE_DISABLE=1 cp -X zf-range-l3.wlm /Volumes/<CARD>/FENESTRA/zf-range-l3.wlm
+COPYFILE_DISABLE=1 cp -X zf-lumix-vr.wlm /Volumes/<CARD>/FENESTRA/zf-lumix-vr.wlm
 find /Volumes/<CARD>/FENESTRA -name '._*' -delete
 ```
 
 ## 相机菜单
 
-在相机上打开 Fenestra 菜单并进入 **`Zf Range L3.2`**（`Multi-hook 125Hz telemetry and Shadow R6`）。机身菜单文字均为英文 ASCII 且已校验 CJK 字体安全。
+在相机上打开 Fenestra 菜单并进入 **`Lumix Video VR`**（`Multi-hook 125Hz telemetry and Shadow R6`）。机身菜单文字均为英文 ASCII 且已校验 CJK 字体安全。
 
 | 选项 | 可选值 | 说明 |
 |---|---|---|
@@ -95,7 +95,7 @@ python3 tools/generate_payload.py --eg /path/to/zf-c301.eg.bin --verify-only
 python3 tools/generate_payload.py --eg /path/to/zf-c301.eg.bin
 ```
 
-### 2. 使用本地 Fenestra 仓库构建 `zf-range-l3.wlm`
+### 2. 使用本地 Fenestra 仓库构建 `zf-lumix-vr.wlm`
 
 ```sh
 python3 tools/build_wlm.py \
@@ -103,27 +103,27 @@ python3 tools/build_wlm.py \
   --eg /path/to/zf-c301.eg.bin
 ```
 
-或在生成 `src/zf_l3_payload.h` 后直接调用 Fenestra SDK 构建脚本：
+或在生成 `src/zf_lvr_payload.h` 后直接调用 Fenestra SDK 构建脚本：
 
 ```sh
-mkdir -p /path/to/Fenestra/modules/zf-range-l3
-cp src/zf_range_l3.c src/zf_l3_payload.h /path/to/Fenestra/modules/zf-range-l3/
+mkdir -p /path/to/Fenestra/modules/zf-lumix-vr
+cp src/zf_lumix_vr.c src/zf_lvr_payload.h /path/to/Fenestra/modules/zf-lumix-vr/
 cd /path/to/Fenestra
-python3 host/build_sdk_module.py modules/zf-range-l3/zf_range_l3.c \
-  --id zf-range-l3 --target zf-c301 --optimize s --output-dir build/zf-range-l3
+python3 host/build_sdk_module.py modules/zf-lumix-vr/zf_lumix_vr.c \
+  --id zf-lumix-vr --target zf-c301 --optimize s --output-dir build/zf-lumix-vr
 ```
 
 ### 3. 运行主机单元测试（无需相机或模拟器）
 
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -Isrc/cave tests/test_l3_cave.c -o /tmp/test_l3_cave && /tmp/test_l3_cave
+  -Isrc/cave tests/test_lumix_vr.c -o /tmp/test_lumix_vr && /tmp/test_lumix_vr
 ```
 
 ### 4. 运行可选的 Unicorn ARM64 三钩子二进制验证
 
 ```sh
-python3 tests/verify_unicorn_l3.py --eg /path/to/zf-c301.eg.bin
+python3 tests/verify_unicorn_lumix_vr.py --eg /path/to/zf-c301.eg.bin
 ```
 
 ## 测试状态
@@ -131,7 +131,7 @@ python3 tests/verify_unicorn_l3.py --eg /path/to/zf-c301.eg.bin
 | 验证层级 | 状态 | 覆盖范围与说明 |
 |---|---|---|
 | 静态锚点与前置指令校验 | **通过** | 3/3 钩子指令 + 4 处 RTOS/`BVRSVC` 指令 + 32 KiB 零填充洞穴均已对照原厂 C 3.01 EG 校验。 |
-| `.wlm` 封装与寄存器审计 | **通过** | `33,464 B`，`relocations = 0`，`entry_abi = 1`，`48` 条 CJK 安全 UI 字符串，`5,202` 条 EL1 + `2,222` 条 EL0 指令，`0` 条 FP/SIMD/`x18`。 |
+| `.wlm` 封装与寄存器审计 | **通过** | `33,460 B`，`relocations = 0`，`entry_abi = 1`，`48` 条 CJK 安全 UI 字符串，`5,202` 条 EL1 + `2,222` 条 EL0 指令，`0` 条 FP/SIMD/`x18`。 |
 | 主机单元测试（ASan + UBSan） | **通过** | 6/6 测试套件 + 20,000 周期模糊测试 + 2,000 组快速 `D0` 重放在 `-Wall -Wextra -Werror` 下全部通过。 |
 | 50,000 次因果基准测试 | **通过** | `0.566%`（`8 ms`, `r = 0.9955`）、`0.342%`（`4 ms`, `r = 0.9984`），`0` 越界周期、`0` 瞬时反转、`0` 实时 `D7`。 |
 | 三轴滚转与时钟边界测试 | **通过** | `98,000 / 98,000` 段随机三轴轨迹（`1–25 ms`）零越界、零非零末速度；小数周期抖动时钟漂移 `0 ms`。 |

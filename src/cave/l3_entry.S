@@ -1,5 +1,5 @@
 /* l3_entry.S - Three zero-collision AArch64 EL1 trampolines + uITRON cyclic ISR
- * for zf-range-l3 L3.2 (0x412D8000..0x412DFFFF, 32 KiB stock-zeroed RX cave,
+ * for zf-lumix-vr L3.2 (0x412D8000..0x412DFFFF, 32 KiB stock-zeroed RX cave,
  * disjoint from zf-keyboard & zf-lumix-color).
  *
  * Hook H1: 0x40E829C8 in BVRSVC event loop (0x40E82944)

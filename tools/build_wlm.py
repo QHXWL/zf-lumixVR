@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and audit zf-range-l3.wlm using a local WonderLantern/Fenestra checkout."""
+"""Build and audit zf-lumix-vr.wlm using a local WonderLantern/Fenestra checkout."""
 from __future__ import annotations
 
 import argparse
@@ -95,7 +95,7 @@ def main() -> None:
         cmd_gen += ["--eg", str(args.eg)]
     subprocess.run(cmd_gen, env=env, check=True)
 
-    n_ui = check_ui_strings(ROOT / "src/zf_range_l3.c")
+    n_ui = check_ui_strings(ROOT / "src/zf_lumix_vr.c")
     fen = args.fenestra.resolve()
     build_sdk = fen / "host/build_sdk_module.py"
     if not build_sdk.exists():
@@ -114,7 +114,7 @@ def main() -> None:
     if not real_gcc or not real_ld:
         raise RuntimeError("AArch64 cross gcc/ld not found in PATH")
 
-    stage = fen / "build" / f"_stage_zf_range_l3_{os.getpid()}"
+    stage = fen / "build" / f"_stage_zf_lumix_vr_{os.getpid()}"
     stage_bin = stage / "bin"
     stage_src = stage / "src"
     stage_out = stage / "out"
@@ -135,14 +135,14 @@ def main() -> None:
 
         env["PATH"] = os.pathsep.join([str(stage_bin), clean_path])
         stage_src.mkdir(parents=True, exist_ok=True)
-        for fn in ("zf_range_l3.c", "zf_l3_payload.h"):
+        for fn in ("zf_lumix_vr.c", "zf_lvr_payload.h"):
             shutil.copy2(ROOT / "src" / fn, stage_src / fn)
 
         subprocess.run(
             [
                 sys.executable, "-B", str(build_sdk),
-                str(stage_src / "zf_range_l3.c"),
-                "--id", "zf-range-l3",
+                str(stage_src / "zf_lumix_vr.c"),
+                "--id", "zf-lumix-vr",
                 "--target", "zf-c301",
                 "--optimize", "s",
                 "--output-dir", str(stage_out),
@@ -160,11 +160,11 @@ def main() -> None:
         elf_candidates = sorted(stage_out.glob("*.elf"))
         if not elf_candidates:
             raise RuntimeError(f"Missing intermediate EL0 .elf in {stage_out}")
-        n_el0 = audit_elf_and_wlm(elf_candidates[0], stage_out / "zf-range-l3.wlm", clean_path)
+        n_el0 = audit_elf_and_wlm(elf_candidates[0], stage_out / "zf-lumix-vr.wlm", clean_path)
 
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        wlm_dst = args.output_dir / "zf-range-l3.wlm"
-        shutil.copy2(stage_out / "zf-range-l3.wlm", wlm_dst)
+        wlm_dst = args.output_dir / "zf-lumix-vr.wlm"
+        shutil.copy2(stage_out / "zf-lumix-vr.wlm", wlm_dst)
         wlm_sha = hashlib.sha256(wlm_dst.read_bytes()).hexdigest()
         meta["wlm_sha256"] = wlm_sha
         (args.output_dir / "module.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile src/cave/{l3_entry.S,l3_cave.c} at 0x412D8000, verify preimages against --eg, and emit src/zf_l3_payload.h."""
+"""Compile src/cave/{l3_entry.S,l3_cave.c} at 0x412D8000, verify preimages against --eg, and emit src/zf_lvr_payload.h."""
 from __future__ import annotations
 
 import argparse
@@ -206,7 +206,7 @@ def main() -> None:
         lines.append(f"    {chunk},")
     lines += ["};", "", "#endif /* ZF_L3_PAYLOAD_H */", ""]
 
-    out_h = ROOT / "src/zf_l3_payload.h"
+    out_h = ROOT / "src/zf_lvr_payload.h"
     out_h.write_text("\n".join(lines), encoding="utf-8")
     print(f"Generated {out_h} ({len(payload)} B, {n_insns} EL1 insns, 0 FP/SIMD/x18, stub @ 0x{text_va:08x})")
 

@@ -21,7 +21,7 @@ SECTIONS {
         . = ALIGN(8);
     }
     _l3_cave_end = .;
-    ASSERT(_l3_cave_end <= 0x412E0000, "zf-range-l3 cave overflow (> 32 KiB)")
+    ASSERT(_l3_cave_end <= 0x412E0000, "zf-lumix-vr cave overflow (> 32 KiB)")
     /DISCARD/ : {
         *(.comment)
         *(.note.*)

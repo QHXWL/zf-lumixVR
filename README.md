@@ -1,6 +1,6 @@
 <p align="right"><b>English</b> | <a href="README.zh-CN.md">简体中文</a></p>
 
-# zf-lumixVR (`v0.4.0` — L3.2 Multi-Hook `zf-range-l3.wlm`)
+# zf-lumixVR (`v0.4.0` — L3.2 Multi-Hook `zf-lumix-vr.wlm`)
 
 Multi-hook, **observation-only** video IBIS telemetry and Lumix-inspired Shadow R6 stabilization module for the **Nikon Zf (firmware C 3.01)** running [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra).
 
@@ -8,7 +8,7 @@ Multi-hook, **observation-only** video IBIS telemetry and Lumix-inspired Shadow 
 > Firmware modules run with full system privileges and patch live firmware code in memory. Bugs or unexpected firmware states can freeze or crash the camera, corrupt a memory card, or require removing the battery to recover. Read the [Disclaimer](#disclaimer) before using this module.
 
 > [!NOTE]
-> **Strictly observation-only (`0` live actuator writes) in `v0.4.0` (`zf-range-l3.wlm`):** `v0.4.0` runs the 3-stage Lumix-inspired supervisory controller and Nikon-envelope R6 shadow planner purely in parallel with the stock IBIS telemetry stream. It **never** sends live actuator positioning commands (`D7`), so physical sensor stabilization remains 100% stock Nikon behavior. Earlier `v0.1.0–v0.3.0` releases (`zf-lumix-vr.wlm`, `D2 0x0F` gain-envelope series) remain available in [Releases](../../releases).
+> **Strictly observation-only (`0` live actuator writes) in `v0.4.0` (`zf-lumix-vr.wlm`):** `v0.4.0` runs the 3-stage Lumix-inspired supervisory controller and Nikon-envelope R6 shadow planner purely in parallel with the stock IBIS telemetry stream. It **never** sends live actuator positioning commands (`D7`), so physical sensor stabilization remains 100% stock Nikon behavior. Earlier `v0.1.0–v0.3.0` releases (`D2 0x0F` gain-envelope series) remain available in [Releases](../../releases).
 
 ## Features
 
@@ -27,9 +27,9 @@ Across **5,000 synthetic motion sequences** (`14–200 mm`, 50,000 total causal 
 
 ### Simulated Sensor Trajectory Overlays (`50 mm`)
 
-The three real corpus waveforms below overlay the **Real Lumix** curve (solid green), **`zf-range-l3` L3.2 Default `8 ms` causal receiver** (dashed blue), and **Stock Nikon Zf Sport `m=64` model** (dotted red) across Normal pan, Active walking, and Boost stationary hold:
+The three real corpus waveforms below overlay the **Real Lumix** curve (solid green), **`zf-lumix-vr` v0.4.0 (L3.2 Default `8 ms` causal receiver)** (dashed blue), and **Stock Nikon Zf Sport `m=64` model** (dotted red) across Normal pan, Active walking, and Boost stationary hold:
 
-![Simulated Sensor Trajectory Overlay: Real Lumix vs. zf-range-l3 vs. Stock Zf Sport](docs/images/trajectory-overlay.png)
+![Simulated Sensor Trajectory Overlay: Real Lumix vs. zf-lumix-vr vs. Stock Zf Sport](docs/images/trajectory-overlay.png)
 
 ### Per-Mode Correlation to Real Lumix & Safety Invariants
 
@@ -56,19 +56,19 @@ Full benchmark breakdowns (including 60-run 6.0-second dynamic transition tests,
 
 ## Install
 
-1. Download `zf-range-l3.wlm` from the [Releases](../../releases) page.
-2. Copy it into the `FENESTRA` folder on your memory card (`FENESTRA/zf-range-l3.wlm`).
+1. Download `zf-lumix-vr.wlm` from the [Releases](../../releases) page.
+2. Copy it into the `FENESTRA` folder on your memory card (`FENESTRA/zf-lumix-vr.wlm`).
 
 On macOS, strip extended attributes and remove AppleDouble `._*` sidecar files so Fenestra's module directory scanner does not encounter stray metadata entries:
 
 ```sh
-COPYFILE_DISABLE=1 cp -X zf-range-l3.wlm /Volumes/<CARD>/FENESTRA/zf-range-l3.wlm
+COPYFILE_DISABLE=1 cp -X zf-lumix-vr.wlm /Volumes/<CARD>/FENESTRA/zf-lumix-vr.wlm
 find /Volumes/<CARD>/FENESTRA -name '._*' -delete
 ```
 
 ## Menu
 
-Open the Fenestra menu on the camera and select **`Zf Range L3.2`** (`Multi-hook 125Hz telemetry and Shadow R6`). All on-camera UI strings are ASCII English and verified CJK-font-safe.
+Open the Fenestra menu on the camera and select **`Lumix Video VR`** (`Multi-hook 125Hz telemetry and Shadow R6`). All on-camera UI strings are ASCII English and verified CJK-font-safe.
 
 | Control | Options | Description |
 |---|---|---|
@@ -95,7 +95,7 @@ python3 tools/generate_payload.py --eg /path/to/zf-c301.eg.bin --verify-only
 python3 tools/generate_payload.py --eg /path/to/zf-c301.eg.bin
 ```
 
-### 2. Build `zf-range-l3.wlm` against a local Fenestra checkout
+### 2. Build `zf-lumix-vr.wlm` against a local Fenestra checkout
 
 ```sh
 python3 tools/build_wlm.py \
@@ -103,27 +103,27 @@ python3 tools/build_wlm.py \
   --eg /path/to/zf-c301.eg.bin
 ```
 
-Or using Fenestra's SDK builder directly after generating `src/zf_l3_payload.h`:
+Or using Fenestra's SDK builder directly after generating `src/zf_lvr_payload.h`:
 
 ```sh
-mkdir -p /path/to/Fenestra/modules/zf-range-l3
-cp src/zf_range_l3.c src/zf_l3_payload.h /path/to/Fenestra/modules/zf-range-l3/
+mkdir -p /path/to/Fenestra/modules/zf-lumix-vr
+cp src/zf_lumix_vr.c src/zf_lvr_payload.h /path/to/Fenestra/modules/zf-lumix-vr/
 cd /path/to/Fenestra
-python3 host/build_sdk_module.py modules/zf-range-l3/zf_range_l3.c \
-  --id zf-range-l3 --target zf-c301 --optimize s --output-dir build/zf-range-l3
+python3 host/build_sdk_module.py modules/zf-lumix-vr/zf_lumix_vr.c \
+  --id zf-lumix-vr --target zf-c301 --optimize s --output-dir build/zf-lumix-vr
 ```
 
 ### 3. Run host unit tests (no camera or emulator required)
 
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -Isrc/cave tests/test_l3_cave.c -o /tmp/test_l3_cave && /tmp/test_l3_cave
+  -Isrc/cave tests/test_lumix_vr.c -o /tmp/test_lumix_vr && /tmp/test_lumix_vr
 ```
 
 ### 4. Run optional Unicorn ARM64 3-hook binary verification
 
 ```sh
-python3 tests/verify_unicorn_l3.py --eg /path/to/zf-c301.eg.bin
+python3 tests/verify_unicorn_lumix_vr.py --eg /path/to/zf-c301.eg.bin
 ```
 
 ## Test Status
@@ -131,7 +131,7 @@ python3 tests/verify_unicorn_l3.py --eg /path/to/zf-c301.eg.bin
 | Verification layer | Status | Scope & Notes |
 |---|---|---|
 | Static pin & preimage check | **PASS** | 3/3 hook preimages + 4 RTOS/`BVRSVC` preimages + 32 KiB zero cave verified against stock C 3.01 EG. |
-| `.wlm` package & register audit | **PASS** | `33,464 B`, `relocations = 0`, `entry_abi = 1`, `48` CJK-safe UI strings, `5,202` EL1 + `2,222` EL0 insns, `0` FP/SIMD/`x18`. |
+| `.wlm` package & register audit | **PASS** | `33,460 B`, `relocations = 0`, `entry_abi = 1`, `48` CJK-safe UI strings, `5,202` EL1 + `2,222` EL0 insns, `0` FP/SIMD/`x18`. |
 | Host unit tests (ASan + UBSan) | **PASS** | 6/6 suites + 20,000-tick fuzz + 2,000 fast-`D0` replays clean under `-Wall -Wextra -Werror`. |
 | Causal 50,000-replay benchmark | **PASS** | `0.566%` (`8 ms`, `r = 0.9955`), `0.342%` (`4 ms`, `r = 0.9984`), `0` outside ticks, `0` reversals, `0` live `D7`. |
 | 3-axis Roll & timing edge suites | **PASS** | `98,000 / 98,000` randomized 3-axis segments (`1–25 ms`) clean; `0 ms` drift across jittered fractional callbacks. |

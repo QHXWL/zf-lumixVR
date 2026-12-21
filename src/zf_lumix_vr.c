@@ -1,4 +1,4 @@
-/* zf_range_l3.c - L3.2 Multi-Hook Observation-Only Telemetry & Shadow R6 WLM
+/* zf_lumix_vr.c - L3.2 Multi-Hook Observation-Only Telemetry & Shadow R6 WLM
  * for Nikon Zf (C 3.01, Fenestra target zf-c301).
  *
  *   - STRICTLY OBSERVATION-ONLY: zero D7 actuator movement; physical IBIS stays 100% stock.
@@ -17,7 +17,7 @@
 #include "fenestra_machine.h"
 #include "fenestra_translation.h"
 #include "fenestra_resources.h"
-#include "zf_l3_payload.h"
+#include "zf_lvr_payload.h"
 
 #define ZF_UI_STR(s)            (s)
 #define MODE_COUNT              3u
@@ -341,7 +341,7 @@ static FxResult submit_ui(const FxServiceModule *api, uint32_t st) {
         c.id = UI_PAGE_ID;
         c.kind = FX_UI_PAGE;
         if (g_ui_caps & FX_UI_CAP_ROOT) c.flags |= FX_UI_ROOT;
-        copy_str(c.label, (uint32_t)sizeof(c.label), ZF_UI_STR("Zf Range L3.2"));
+        copy_str(c.label, (uint32_t)sizeof(c.label), ZF_UI_STR("Lumix Video VR"));
         copy_str(c.text, (uint32_t)sizeof(c.text), ZF_UI_STR("Multi-hook 125Hz telemetry and Shadow R6"));
     } else if (st == ST_UI_MODE || st == ST_REFRESH_MODE) {
         c.id = UI_MODE_ID;

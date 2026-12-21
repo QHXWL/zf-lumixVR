@@ -20,7 +20,7 @@ from unicorn.arm64_const import (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-PAYLOAD_H = ROOT / "src/zf_l3_payload.h"
+PAYLOAD_H = ROOT / "src/zf_lvr_payload.h"
 
 CODE_BASE = 0x40160000
 CAVE_VA = 0x412D8000

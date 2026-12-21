@@ -1,6 +1,6 @@
 # Notice
 
-zf-lumixVR (`v0.4.0` / L3.2 module file `zf-range-l3.wlm`, module id `zf-range-l3`) — Copyright (C) 2026 QHXWL.
+zf-lumixVR (module file `zf-lumix-vr.wlm`, module id `zf-lumix-vr`) — Copyright (C) 2026 QHXWL.
 
 Licensed under Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
 (CC BY-NC-SA 4.0, unmodified text in `LICENSE`), with the additional commercial photography
