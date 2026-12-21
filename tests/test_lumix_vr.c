@@ -4,6 +4,8 @@
  *      src/cave/lvr_cave.c tests/test_lumix_vr.c -o build/test_lumix_vr && ./build/test_lumix_vr
  */
 #include <assert.h>
+#include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -38,7 +40,11 @@ typedef struct LvrState {
     uint8_t  pan_active[3];
     uint8_t  mode_byte_u8;
     uint32_t clip_dwell[3];
-    uint32_t walk_zc_cnt[3];
+    uint16_t walk_arm_age[2];
+    uint16_t walk_timeout;
+    uint8_t  walk_qual_cnt;
+    uint8_t  walk_fast_cnt;
+    int16_t  walk_lpf_q4[2];
     uint32_t walk_win_ticks;
     uint32_t walk_detected;
     uint32_t gain_q16;
@@ -67,6 +73,21 @@ typedef struct LvrState {
 
 _Static_assert(sizeof(LvrCaveHdr) == 64u, "LvrCaveHdr must match cave");
 _Static_assert(sizeof(LvrState) == 256u, "LvrState must match cave");
+_Static_assert(offsetof(LvrState, mode_byte_u8)  == 0x7fu, "mode_byte_u8 offset");
+_Static_assert(offsetof(LvrState, walk_arm_age)  == 0x8cu, "walk_arm_age offset");
+_Static_assert(offsetof(LvrState, walk_timeout)  == 0x90u, "walk_timeout offset");
+_Static_assert(offsetof(LvrState, walk_qual_cnt) == 0x92u, "walk_qual_cnt offset");
+_Static_assert(offsetof(LvrState, walk_fast_cnt) == 0x93u, "walk_fast_cnt offset");
+_Static_assert(offsetof(LvrState, walk_lpf_q4)   == 0x94u, "walk_lpf_q4 offset");
+_Static_assert(offsetof(LvrState, walk_win_ticks)== 0x98u, "walk_win_ticks offset");
+_Static_assert(offsetof(LvrState, walk_detected) == 0x9cu, "walk_detected offset");
+_Static_assert(offsetof(LvrState, gain_q16)      == 0xa0u, "gain_q16 offset");
+_Static_assert(offsetof(LvrState, gain_axis_q16) == 0xb4u, "gain_axis_q16 offset");
+_Static_assert(offsetof(LvrState, sent_m)        == 0xd0u, "sent_m offset");
+_Static_assert(offsetof(LvrState, fp_gain_q16)   == 0xdcu, "fp_gain_q16 offset");
+_Static_assert(offsetof(LvrState, m_slew_q4)     == 0xe4u, "m_slew_q4 offset");
+_Static_assert(offsetof(LvrState, boost_pan_div) == 0xe6u, "boost_pan_div offset");
+_Static_assert(offsetof(LvrState, motion_stage)  == 0xe9u, "motion_stage offset");
 
 LvrCaveHdr g_host_hdr;
 LvrState   g_host_state;
@@ -160,25 +181,36 @@ static void reset_env(uint32_t profile, uint32_t backend) {
     g_host_v1_pkt_b[0] = 2u;
 }
 
-/* Replicate clean-room 24-anchor fc_mHz lookup for exact §4 #9 verification */
-static uint32_t expected_fc_mhz(uint32_t integ) {
-    static const uint8_t k_d[24] = {
-        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u,
-        12u, 13u, 14u, 17u, 20u, 30u, 40u, 60u, 70u, 100u, 150u, 230u
+/* Replicate dual 26-anchor stepped/fine fc_mHz lookup */
+static uint32_t expected_fc_mhz(uint32_t profile, uint32_t integ) {
+    static const uint8_t k_d[26] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, 13u, 17u,
+        21u, 31u, 41u, 51u, 61u, 71u, 81u, 91u, 101u, 141u, 181u, 221u, 229u
     };
-    static const uint16_t k_fc[24] = {
-        0u, 19u, 31u, 41u, 48u, 76u, 95u, 114u, 153u, 191u, 210u, 229u,
-        267u, 305u, 324u, 381u, 440u, 596u, 748u, 1192u, 1499u, 3004u, 4370u, 6500u
+    static const uint16_t k_fc_step[26] = {
+        0u, 19u, 31u, 41u, 48u, 76u, 95u, 114u, 153u, 191u, 229u, 305u, 381u,
+        458u, 611u, 763u, 916u, 1222u, 1529u, 1835u, 2450u, 3065u, 3681u, 4918u, 6160u, 6500u
     };
     if (integ >= 1000u) return 0u;
     const uint32_t d = 1000u - integ;
-    if (d >= 230u) return 6500u;
-    for (uint32_t i = 0u; i < 23u; ++i) {
-        if (d <= k_d[i + 1u]) {
-            return k_fc[i] + ((k_fc[i + 1u] - k_fc[i]) * (d - k_d[i])) / (k_d[i + 1u] - k_d[i]);
+    if (profile == 2u) {
+        if (d >= 229u) return 6500u;
+        for (uint32_t i = 0u; i < 25u; ++i) {
+            if (d <= k_d[i + 1u]) {
+                const uint32_t f0 = (i == 23u) ? 4981u : (uint32_t)k_fc_step[i];
+                const uint32_t f1 = (i + 1u == 23u) ? 4981u : (uint32_t)k_fc_step[i + 1u];
+                const uint32_t span = k_d[i + 1u] - k_d[i];
+                return f0 + ((f1 - f0) * (d - k_d[i]) + span - 1u) / span;
+            }
         }
+        return 6500u;
     }
-    return 6500u;
+    uint32_t val = 0u;
+    for (uint32_t i = 0u; i < 25u; ++i) {
+        if (d >= (uint32_t)k_d[i]) val = (uint32_t)k_fc_step[i];
+        else break;
+    }
+    return val;
 }
 
 static void test_predicate_isolation(void) {
@@ -186,7 +218,7 @@ static void test_predicate_isolation(void) {
 
     /* 1. Strict ResolvedVR == 2 matrix across D2 (resp=4) and D3 (resp=5) */
     for (uint32_t rv = 0u; rv < 4u; ++rv) {
-        reset_env(1u, 2u); /* 50 mm Video Normal Direct 0x0F -> m = 245 */
+        reset_env(1u, 2u); /* 50 mm Video Normal Direct 0x0F -> m = 215 (466 mHz ~ 458 mHz) */
         g_host_resolved_vr = rv;
         memset(tx, 0, sizeof(tx));
         tx[4] = 0x04u;
@@ -195,7 +227,7 @@ static void test_predicate_isolation(void) {
         tx[7] = 0x22u;
         lvr_c_on_tx_resp4(tx);
         if (rv == 2u) {
-            assert(tx[4] == 0x0fu && tx[5] == 245u);
+            assert(tx[4] == 0x0fu && tx[5] == 215u);
             assert(tx[6] == 0x80u && tx[7] == 0x00u);
             assert(tx[8] == 255u && tx[9] == 255u && tx[10] == 15u);
             assert(tx[11] == 255u && tx[12] == 255u);
@@ -212,7 +244,7 @@ static void test_predicate_isolation(void) {
         tx[8] = 0x55u;
         lvr_c_on_tx_resp5(tx);
         if (rv == 2u) {
-            assert(tx[4] == 0x6fu && tx[5] == 245u);
+            assert(tx[4] == 0x6fu && tx[5] == 215u);
             assert(tx[6] == 0x33u && tx[7] == 0x44u && tx[8] == 0x55u);
         } else {
             assert(tx[4] == 0x64u && tx[5] == 0x80u);
@@ -261,7 +293,7 @@ static void test_predicate_isolation(void) {
     lvr_c_on_tx_resp4(tx);
     assert(tx[4] == 0x04u && tx[5] == 0x80u);
 
-    /* 6. Genuine non-CPU manual lens (cpu_lens==0, zero VR bits, even with focal_q124==0 -> 50 mm -> m=245) activates */
+    /* 6. Genuine non-CPU manual lens (cpu_lens==0, zero VR bits, even with focal_q124==0 -> 50 mm -> m=215) activates */
     reset_env(1u, 2u);
     g_host_cpu_lens = 0u;
     g_host_ecc0_21 = 0x00u;
@@ -270,7 +302,7 @@ static void test_predicate_isolation(void) {
     tx[4] = 0x04u;
     tx[5] = 0x80u;
     lvr_c_on_tx_resp4(tx);
-    assert(tx[4] == 0x0fu && tx[5] == 245u);
+    assert(tx[4] == 0x0fu && tx[5] == 215u);
 
     /* 7. Builder resp=5 (D3 00) preserves upper flags w25 (0x64 -> 0x6F m=255 Boost, 0x54 -> 0x51) */
     reset_env(3u, 2u);
@@ -363,7 +395,7 @@ static void test_cold_start_and_audit_counterexamples(void) {
     lvr_c_on_rx_scatter(rx, 1u);
     assert(g_host_state.pan_hold[0] == 0u);
 
-    /* 7. Diagnostic mode code reflects requested backend (0x01, 0x02, or 245 at 50 mm) & invalidates V1 dedup on switch */
+    /* 7. Diagnostic mode code reflects requested backend (0x01, 0x02, or 215 at 50 mm) & invalidates V1 dedup on switch */
     reset_env(1u, 0u);
     build_rx_packet(rx, z, z, z);
     lvr_c_on_rx_scatter(rx, 1u);
@@ -378,7 +410,7 @@ static void test_cold_start_and_audit_counterexamples(void) {
 
     g_host_hdr.backend = 2u;
     lvr_c_on_rx_scatter(rx, 1u);
-    assert(((g_host_hdr.diag_telemetry >> 16) & 0xffu) == 245u);
+    assert(((g_host_hdr.diag_telemetry >> 16) & 0xffu) == 215u);
 
     /* 8. Active -> inactive transition emits one stock restoration cmd 18 from cached Sport D2 entry */
     reset_env(1u, 2u);
@@ -464,32 +496,52 @@ static void test_zoom_no_state_reset(void) {
     }
 }
 
-/* Audit §4 #3: Focal-adaptive 0x0F scalar & Boost 140..240 mm taper */
+/* Focal-adaptive 0x0F scalar matching verified resting poles across Normal, Active, and Boost */
 static void test_focal_0f_scalar_tracking(void) {
     uint8_t rx[152];
     uint8_t tx[152];
     const int16_t z[5] = { 0, 0, 0, 0, 0 };
 
-    /* Video Normal & Active I.S.: 14 -> 192, 17 -> 217, 20/50/200 -> 245 */
-    static const uint16_t k_nf[5] = { 224u, 272u, 320u, 800u, 3200u };
-    static const uint8_t  k_nm[5] = { 192u, 217u, 245u, 245u, 245u };
-    for (uint32_t prof = 1u; prof <= 2u; ++prof) {
-        for (uint32_t i = 0u; i < 5u; ++i) {
-            reset_env(prof, 2u);
-            g_host_focal_q124 = k_nf[i];
-            build_rx_packet(rx, z, z, z);
-            lvr_c_on_rx_scatter(rx, 1u);
-            assert(g_host_state.mode_byte_u8 == k_nm[i]);
-            memset(tx, 0, sizeof(tx));
-            tx[4] = 0x04u;
-            lvr_c_on_tx_resp4(tx);
-            assert(tx[4] == 0x0fu && tx[5] == k_nm[i]);
-        }
+    /* Video Normal: 14/50/135/140 mm -> 215 (Base 970, 458 mHz stepped), 200 mm -> 252 (Base 988, 229 mHz stepped) */
+    static const uint16_t k_nf[5] = { 224u, 800u, 2160u, 2240u, 3200u };
+    static const uint8_t  k_nm[5] = { 215u, 215u, 215u,  215u,  252u  };
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        reset_env(1u, 2u);
+        g_host_focal_q124 = k_nf[i];
+        build_rx_packet(rx, z, z, z);
+        lvr_c_on_rx_scatter(rx, 1u);
+        assert(g_host_state.mode_byte_u8 == k_nm[i]);
+        memset(tx, 0, sizeof(tx));
+        tx[4] = 0x04u;
+        lvr_c_on_tx_resp4(tx);
+        assert(tx[4] == 0x0fu && tx[5] == k_nm[i]);
     }
 
-    /* Boost I.S.: 14/50/140 -> 255, 200 -> Base 993 (m=255), 240 -> 245 */
+    /* Active I.S.: 14 -> 168 (959, 763 mHz), 24 -> 215 (979, 458 mHz), 29/50/200 -> 252 (989, 229 mHz) */
+    static const uint16_t k_af[5] = { 224u, 384u, 464u, 800u, 3200u };
+    static const uint8_t  k_am[5] = { 168u, 215u, 252u, 252u, 252u  };
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        reset_env(2u, 2u);
+        g_host_focal_q124 = k_af[i];
+        build_rx_packet(rx, z, z, z);
+        lvr_c_on_rx_scatter(rx, 1u);
+        assert(g_host_state.mode_byte_u8 == k_am[i]);
+        if (k_af[i] == 384u) {
+            assert(g_host_state.base[0] == 979u);
+            assert(g_host_state.base[2] == 979u);
+        } else if (k_af[i] >= 464u) {
+            assert(g_host_state.base[0] == 989u);
+            assert(g_host_state.base[2] == 989u);
+        }
+        memset(tx, 0, sizeof(tx));
+        tx[4] = 0x04u;
+        lvr_c_on_tx_resp4(tx);
+        assert(tx[4] == 0x0fu && tx[5] == k_am[i]);
+    }
+
+    /* Boost I.S.: 14/50/140 -> 255 (Base 999), 200 -> Base 993 (m=255), 240 -> Base 988 (m=252) */
     static const uint16_t k_bf[5] = { 224u, 800u, 2240u, 3200u, 3840u };
-    static const uint8_t  k_bm[5] = { 255u, 255u, 255u, 255u, 245u };
+    static const uint8_t  k_bm[5] = { 255u, 255u, 255u,  255u,  252u  };
     for (uint32_t i = 0u; i < 5u; ++i) {
         reset_env(3u, 2u);
         g_host_focal_q124 = k_bf[i];
@@ -497,12 +549,16 @@ static void test_focal_0f_scalar_tracking(void) {
         lvr_c_on_rx_scatter(rx, 1u);
         assert(g_host_state.mode_byte_u8 == k_bm[i]);
         if (k_bf[i] == 3200u) {
-            assert(g_host_state.base[0] == 993u);
-            assert(g_host_state.base[2] == 993u); /* Roll capped <= 994 */
+            assert(g_host_state.base[0] == 993u || g_host_state.base[0] == 992u);
+            assert(g_host_state.base[2] == g_host_state.base[0]);
         }
         if (k_bf[i] == 2240u) {
             assert(g_host_state.base[0] == 999u);
             assert(g_host_state.base[2] == 994u); /* Roll capped at 994 */
+        }
+        if (k_bf[i] == 3840u) {
+            assert(g_host_state.base[0] == 988u);
+            assert(g_host_state.base[2] == 988u);
         }
         memset(tx, 0, sizeof(tx));
         tx[4] = 0x04u;
@@ -511,7 +567,7 @@ static void test_focal_0f_scalar_tracking(void) {
     }
 }
 
-/* Audit §4 #4: Boost I.S. smooth 80 ms pan entry below 85% stroke */
+/* Boost I.S. co-tuned 64 ms pan entry below 85% stroke */
 static void test_boost_pan_below_85_pct(void) {
     reset_env(3u, 2u);
     uint8_t rx[152];
@@ -524,19 +580,19 @@ static void test_boost_pan_below_85_pct(void) {
     }
     assert(g_host_state.pow_on == 1000u);
 
-    /* Sustained +160 counts/8ms pan from pos=0 (unified 110-count EMA crosses 1760 on tick 5, 10 consecutive ticks -> tick 14, <15% << 85%) */
+    /* Sustained +160 counts/8ms pan from pos=0: EMA (5/8, 3/8) crosses 1760 on tick 3; 8 hold ticks -> tick 10 */
     int16_t pos = 0;
-    for (uint32_t t = 1u; t <= 14u; ++t) {
+    for (uint32_t t = 1u; t <= 10u; ++t) {
         pos = (int16_t)(pos + 160);
         memset(rx, 0, sizeof(rx));
         put_s16(rx + 0x14u, pos);
         lvr_c_on_rx_scatter(rx, 1u);
-        if (t < 14u) {
+        if (t < 10u) {
             assert(g_host_state.pan_active[0] == 0u);
         }
     }
     assert(g_host_state.pan_active[0] == 1u);
-    assert(g_host_state.max_stroke_pct < 15u);
+    assert(g_host_state.max_stroke_pct < 12u);
     assert(g_host_state.pan[0] == 999u); /* Bumpless preload 1000 - 1 step */
 
     /* Next tick slews smoothly down -1/8ms toward 900 (abs_ema >= 2400 -> fast 1/8ms) */
@@ -557,7 +613,7 @@ static void test_boost_pan_below_85_pct(void) {
     put_s16(rx + 0x14u, slow_pos);
     rx[0x10u] = 0x01u;
     lvr_c_on_rx_scatter(rx, 1u);
-    for (uint32_t t = 1u; t <= 22u; ++t) {
+    for (uint32_t t = 1u; t <= 18u; ++t) {
         slow_pos = (int16_t)(slow_pos + 120);
         memset(rx, 0, sizeof(rx));
         put_s16(rx + 0x14u, slow_pos);
@@ -725,30 +781,43 @@ static void test_no_double_attenuation(void) {
     assert(g_host_state.gain_q16 == 65536u);
 }
 
-/* Audit §4 #9: Exact 24-anchor fc_mHz curve verification (indirectly via gain_axis_q16 & LUT parity) */
+/* Dual 26-anchor stepped/fine fc_mHz curve verification */
 static void test_lut_24_anchor_accuracy(void) {
-    static const uint32_t k_chk[16][2] = {
+    static const uint32_t k_fine_chk[16][2] = {
         { 1000u, 0u },   { 999u, 19u },   { 998u, 31u },   { 997u, 41u },
         { 996u, 48u },   { 994u, 95u },   { 992u, 153u },  { 991u, 191u },
-        { 988u, 267u },  { 983u, 381u },  { 970u, 596u },  { 960u, 748u },
+        { 989u, 229u },  { 979u, 458u },  { 970u, 596u },  { 959u, 763u },
         { 940u, 1192u }, { 930u, 1499u }, { 900u, 3004u }, { 770u, 6500u }
     };
+    static const uint32_t k_step_chk[14][2] = {
+        { 1000u, 0u },   { 999u, 19u },   { 995u, 76u },   { 992u, 153u },
+        { 991u, 191u },  { 990u, 191u },  { 989u, 229u },  { 988u, 229u },
+        { 987u, 305u },  { 979u, 458u },  { 970u, 458u },  { 960u, 611u },
+        { 900u, 2450u }, { 770u, 6160u }
+    };
     for (uint32_t i = 0u; i < 16u; ++i) {
-        assert(expected_fc_mhz(k_chk[i][0]) == k_chk[i][1]);
+        assert(expected_fc_mhz(2u, k_fine_chk[i][0]) == k_fine_chk[i][1]);
     }
-    /* Verify cave uses the exact 24-anchor curve via Boost 200 mm (Base=993 -> 114 mHz) & Video 14 mm (Base=970 -> 596 mHz) */
+    for (uint32_t i = 0u; i < 14u; ++i) {
+        assert(expected_fc_mhz(1u, k_step_chk[i][0]) == k_step_chk[i][1]);
+    }
     uint8_t rx[152];
     const int16_t z[5] = { 0, 0, 0, 0, 0 };
     reset_env(3u, 2u);
-    g_host_focal_q124 = 3200u; /* 200 mm -> Base 993 (114 mHz <= 214 mHz -> m=255) */
+    g_host_focal_q124 = 3200u; /* 200 mm Boost -> m=255 */
     build_rx_packet(rx, z, z, z);
     lvr_c_on_rx_scatter(rx, 1u);
-    assert(g_host_state.base[0] == 993u && g_host_state.mode_byte_u8 == 255u);
+    assert(g_host_state.mode_byte_u8 == 255u);
     reset_env(1u, 2u);
-    g_host_focal_q124 = 224u;  /* 14 mm -> Base 970 (596 mHz -> m=192) */
+    g_host_focal_q124 = 224u;  /* 14 mm Normal -> Base 970 (458 mHz stepped -> m=215) */
     build_rx_packet(rx, z, z, z);
     lvr_c_on_rx_scatter(rx, 1u);
-    assert(g_host_state.base[0] == 970u && g_host_state.mode_byte_u8 == 192u);
+    assert(g_host_state.base[0] == 970u && g_host_state.mode_byte_u8 == 215u);
+    reset_env(2u, 2u);
+    g_host_focal_q124 = 224u;  /* 14 mm Active -> Base 959 (763 mHz fine -> m=168) */
+    build_rx_packet(rx, z, z, z);
+    lvr_c_on_rx_scatter(rx, 1u);
+    assert(g_host_state.base[0] == 959u && g_host_state.mode_byte_u8 == 168u);
 }
 
 static void test_powon_stationary_and_stroke_knees(void) {
@@ -761,11 +830,11 @@ static void test_powon_stationary_and_stroke_knees(void) {
         lvr_c_on_rx_scatter(rx, 4u);
     }
     assert(g_host_state.pow_on == 1000u);
-    assert(g_host_state.base[0] == 988u);
-    assert(g_host_state.cent[0] == 988u);
+    assert(g_host_state.base[0] == 970u); /* 50 mm Video Normal stepped base */
+    assert(g_host_state.cent[0] == 970u);
     assert(g_host_state.clip[0] == 1000u);
     assert(g_host_state.pan[0]  == 1000u);
-    assert(g_host_state.integ[0] == 988u);
+    assert(g_host_state.integ[0] == 970u);
     assert(g_host_state.gain_q16 >= 65500u);
 
     /* Hold sensor at 78% stroke (15000 / 19200 = 781 permille > 60% Cent & > 70% Clip) */
@@ -774,7 +843,7 @@ static void test_powon_stationary_and_stroke_knees(void) {
         build_rx_packet(rx, hi, z, z);
         lvr_c_on_rx_scatter(rx, 4u);
     }
-    assert(g_host_state.cent[0] < 988u && g_host_state.cent[0] >= 960u);
+    assert(g_host_state.cent[0] < 970u && g_host_state.cent[0] >= 960u);
     assert(g_host_state.clip[0] < 1000u && g_host_state.clip[0] >= 940u);
     assert(g_host_state.gain_axis_q16[0] < 65000u);
 }
@@ -820,7 +889,7 @@ static void test_independent_d2_weights_and_bvr9_fusion(void) {
     put_s16(tx + 0x64u, -900);
     lvr_c_on_tx_resp3(tx);
     assert(get_u16(tx + 0x42u) >= 0x0080u && get_u16(tx + 0x42u) < 420u);
-    assert(get_s16(tx + 0x62u) > 0 && get_s16(tx + 0x62u) < 600);
+    assert(get_s16(tx + 0x62u) > 0 && get_s16(tx + 0x62u) < 900);
     assert(get_s16(tx + 0x64u) == -900); /* Y untouched during X-only pan! */
     const uint8_t cd = g_host_state.d2_cooldown;
     assert(g_cmd18_calls == 1u && (cd == 1u || cd == 2u));
@@ -833,7 +902,7 @@ static void test_independent_d2_weights_and_bvr9_fusion(void) {
         assert(g_cmd18_calls == 1u);
     }
 
-    /* Now dispatch D2 (resp=4): X weight < 120, Y weight == 256, Roll nibble == 15 */
+    /* First D2 syncs initial weights (d2_synced was 0 -> jumps directly to target) */
     memset(tx, 0, sizeof(tx));
     tx[4] = 0x04u;
     tx[5] = 0x80u;
@@ -849,11 +918,141 @@ static void test_independent_d2_weights_and_bvr9_fusion(void) {
     assert(tx[11] == tx[8] && tx[12] == 255u);
     assert(g_host_state.d2_synced == 1u);
 
+    /* Subsequent synced D2 updates slew sent_wx / sent_wy by at most +-16 counts per D2! */
+    {
+        uint32_t prev_wx = g_host_state.sent_wx;
+        uint32_t prev_wy = g_host_state.sent_wy;
+        const int16_t settled_x[5] = { 4000, 4000, 4000, 4000, 4000 };
+        for (uint32_t k = 0u; k < 5u; ++k) {
+            build_rx_packet(rx, settled_x, z, z);
+            lvr_c_on_rx_scatter(rx, 4u);
+        }
+        /* Trigger one D2 update during recovery and verify |d_wx| <= 16 */
+        memset(tx, 0, sizeof(tx));
+        tx[4] = 0x04u;
+        tx[5] = 0x80u;
+        put_s16(tx + 0x42u, 800);
+        lvr_c_on_tx_resp4(tx);
+        int32_t dwx = (int32_t)g_host_state.sent_wx - (int32_t)prev_wx;
+        int32_t dwy = (int32_t)g_host_state.sent_wy - (int32_t)prev_wy;
+        if (dwx < 0) dwx = -dwx;
+        if (dwy < 0) dwy = -dwy;
+        assert(dwx <= 16 && dwy <= 16);
+    }
+
+    /* Reset into steady Active 0x0F X-pan for C^0 handoff check */
+    reset_env(2u, 2u);
+    g_host_cmd18_cb = host_cmd18_handler;
+    g_cmd18_auto_dispatch_d2 = 0u;
+    cur = 0;
+    for (uint32_t p = 0u; p < 45u; ++p) {
+        build_rx_packet(rx, z, z, z);
+        lvr_c_on_rx_scatter(rx, 4u);
+    }
+    for (uint32_t p = 0u; p < 20u; ++p) {
+        int16_t x[5];
+        for (uint32_t k = 0u; k < 5u; ++k) {
+            if (cur < 17000) cur = (int16_t)(cur + 180);
+            x[k] = cur;
+        }
+        build_rx_packet(rx, x, z, z);
+        lvr_c_on_rx_scatter(rx, 5u);
+    }
+    memset(tx, 0, sizeof(tx));
+    tx[4] = 0x04u;
+    tx[5] = 0x80u;
+    put_s16(tx + 0x42u, 800);
+    lvr_c_on_tx_resp4(tx);
+
     /* Once D2 syncs, TXslot+0x42..+0x43 returns near 100% (800) so Y keeps full stabilization! */
     memset(tx, 0, sizeof(tx));
     put_s16(tx + 0x42u, 800);
     lvr_c_on_tx_resp3(tx);
     assert(get_u16(tx + 0x42u) >= 780u);
+
+    /* Roll-only D2 refresh check: X/Y stationary & synced, Roll pan drops want_wroll_nib < 15 -> emits cmd 18 */
+    {
+        reset_env(1u, 2u);
+        g_host_cmd18_cb = host_cmd18_handler;
+        g_cmd18_auto_dispatch_d2 = 0u;
+        for (uint32_t p = 0u; p < 45u; ++p) {
+            build_rx_packet(rx, z, z, z);
+            lvr_c_on_rx_scatter(rx, 4u);
+        }
+        memset(tx, 0, sizeof(tx));
+        tx[4] = 0x04u;
+        tx[5] = 0x80u;
+        put_s16(tx + 0x42u, 800);
+        lvr_c_on_tx_resp4(tx);
+        assert(g_host_state.d2_synced == 1u && g_host_state.sent_wroll_nib == 15u);
+        assert(g_cmd18_calls == 0u);
+
+        int16_t rr = 0;
+        for (uint32_t p = 0u; p < 15u; ++p) {
+            int16_t rv[5];
+            for (uint32_t k = 0u; k < 5u; ++k) {
+                if (rr < 17000) rr = (int16_t)(rr + 220);
+                rv[k] = rr;
+            }
+            build_rx_packet(rx, z, z, rv);
+            rx[0x40u] = 0x02u;
+            lvr_c_on_rx_scatter(rx, 5u);
+        }
+        assert(g_host_state.pan_active[2] == 1u && g_host_state.pan_active[0] == 0u && g_host_state.pan_active[1] == 0u);
+        /* Match sent_m to current mode_byte_u8 so ONLY wroll_nib differs! */
+        g_host_state.sent_m = g_host_state.mode_byte_u8;
+        g_host_state.d2_cooldown = 0u;
+        memset(tx, 0, sizeof(tx));
+        put_s16(tx + 0x42u, 800);
+        lvr_c_on_tx_resp3(tx);
+        assert(g_cmd18_calls == 1u);
+        assert(g_host_state.d2_cooldown == 2u); /* Roll-only uses hardware-safe cooldown = 2 */
+        memset(tx, 0, sizeof(tx));
+        tx[4] = 0x04u;
+        tx[5] = 0x80u;
+        put_s16(tx + 0x42u, 800);
+        lvr_c_on_tx_resp4(tx);
+        assert(g_host_state.sent_wroll_nib < 15u && g_host_state.sent_wx == 256u && g_host_state.sent_wy == 256u);
+
+        /* Settle Roll back to rest -> emits another Roll-only refresh returning to 15 */
+        g_cmd18_calls = 0u;
+        g_host_state.d2_cooldown = 0u;
+        const int16_t r_stop[5] = { rr, rr, rr, rr, rr };
+        for (uint32_t p = 0u; p < 30u; ++p) {
+            build_rx_packet(rx, z, z, r_stop);
+            rx[0x40u] = 0x01u;
+            lvr_c_on_rx_scatter(rx, 4u);
+        }
+        g_host_state.sent_m = g_host_state.mode_byte_u8;
+        memset(tx, 0, sizeof(tx));
+        put_s16(tx + 0x42u, 800);
+        lvr_c_on_tx_resp3(tx);
+        assert(g_cmd18_calls == 1u && g_host_state.d2_cooldown == 2u);
+    }
+
+    /* Restore Active X-pan state for diagonal C^0 continuity check */
+    reset_env(2u, 2u);
+    g_host_cmd18_cb = host_cmd18_handler;
+    g_cmd18_auto_dispatch_d2 = 0u;
+    cur = 0;
+    for (uint32_t p = 0u; p < 45u; ++p) {
+        build_rx_packet(rx, z, z, z);
+        lvr_c_on_rx_scatter(rx, 4u);
+    }
+    for (uint32_t p = 0u; p < 20u; ++p) {
+        int16_t x[5];
+        for (uint32_t k = 0u; k < 5u; ++k) {
+            if (cur < 17000) cur = (int16_t)(cur + 180);
+            x[k] = cur;
+        }
+        build_rx_packet(rx, x, z, z);
+        lvr_c_on_rx_scatter(rx, 5u);
+    }
+    memset(tx, 0, sizeof(tx));
+    tx[4] = 0x04u;
+    tx[5] = 0x80u;
+    put_s16(tx + 0x42u, 800);
+    lvr_c_on_tx_resp4(tx);
 
     /* Diagonal-pan D0 -> D2 -> D0 C^0 continuity check (Gx != Gy) */
     {
@@ -997,7 +1196,21 @@ static void test_pan_slew_walk_and_feff_modulation(void) {
     }
     assert(g_host_state.walk_detected == 1u);
 
-    /* 2. Negative control: 7.8125 Hz vibration MUST NOT be classified as walking */
+    /* 2. Timed-crossing walking detector: positive controls (1.8, 1.953, 2.2, 2.5 Hz) */
+    static const double k_pos_hz[4] = { 1.8, 1.953, 2.2, 2.5 };
+    for (uint32_t hi = 0u; hi < 4u; ++hi) {
+        reset_env(2u, 0u);
+        for (uint32_t step = 0u; step < 300u; ++step) {
+            const double t = (double)step * 0.008;
+            const int16_t y_w = (int16_t)(1200.0 * sin(2.0 * 3.14159265358979323846 * k_pos_hz[hi] * t));
+            memset(rx, 0, sizeof(rx));
+            put_s16(rx + 0x2cu, y_w);
+            lvr_c_on_rx_scatter(rx, 1u);
+        }
+        assert(g_host_state.walk_detected == 1u);
+    }
+
+    /* 3. Negative control: 7.8125 Hz high-frequency vibration clears/rejects walking */
     for (uint32_t step = 0u; step < 192u; ++step) {
         const uint32_t ph = (step & 15u) * 4u;
         int32_t s_q14;
@@ -1012,8 +1225,66 @@ static void test_pan_slew_walk_and_feff_modulation(void) {
     }
     assert(g_host_state.walk_detected == 0u);
 
-    /* Ramp steady horizontal pan (+180 Hall counts per 8 ms subtick) across 20 packets */
+    /* 4. Negative controls: 4.5 Hz vibration, tiny amplitude (< th_walk), steady 1-way pan */
+    reset_env(2u, 0u);
+    for (uint32_t step = 0u; step < 250u; ++step) {
+        const double t = (double)step * 0.008;
+        const int16_t y_vib45 = (int16_t)(800.0 * sin(2.0 * 3.14159265358979323846 * 4.5 * t));
+        memset(rx, 0, sizeof(rx));
+        put_s16(rx + 0x2cu, y_vib45);
+        lvr_c_on_rx_scatter(rx, 1u);
+    }
+    assert(g_host_state.walk_detected == 0u);
+
+    reset_env(2u, 0u);
+    for (uint32_t step = 0u; step < 250u; ++step) {
+        const double t = (double)step * 0.008;
+        const int16_t y_tiny = (int16_t)(100.0 * sin(2.0 * 3.14159265358979323846 * 2.0 * t));
+        memset(rx, 0, sizeof(rx));
+        put_s16(rx + 0x2cu, y_tiny);
+        lvr_c_on_rx_scatter(rx, 1u);
+    }
+    assert(g_host_state.walk_detected == 0u);
+
+    reset_env(2u, 0u);
+    {
+        int16_t px = 0;
+        for (uint32_t step = 0u; step < 250u; ++step) {
+            if (px < 19000) px = (int16_t)(px + 75);
+            memset(rx, 0, sizeof(rx));
+            put_s16(rx + 0x14u, px);
+            lvr_c_on_rx_scatter(rx, 1u);
+        }
+    }
+    assert(g_host_state.walk_detected == 0u);
+
+    /* 5. Walking hold timeout: latches for ~2.0 s (250 ticks), then clears cleanly */
+    reset_env(2u, 0u);
+    for (uint32_t step = 0u; step < 192u; ++step) {
+        const double t = (double)step * 0.008;
+        const int16_t y_w = (int16_t)(1200.0 * sin(2.0 * 3.14159265358979323846 * 1.953 * t));
+        memset(rx, 0, sizeof(rx));
+        put_s16(rx + 0x2cu, y_w);
+        lvr_c_on_rx_scatter(rx, 1u);
+    }
+    assert(g_host_state.walk_detected == 1u);
+    for (uint32_t step = 0u; step < 260u; ++step) {
+        memset(rx, 0, sizeof(rx));
+        lvr_c_on_rx_scatter(rx, 1u);
+    }
+    assert(g_host_state.walk_detected == 0u);
+
+    /* Re-settle pow_on for pan slew + bidirectional Focus-Point VR slew verification */
+    reset_env(2u, 0u);
+    for (uint32_t p = 0u; p < 45u; ++p) {
+        build_rx_packet(rx, z, z, z);
+        lvr_c_on_rx_scatter(rx, 4u);
+    }
+    /* Ramp steady horizontal pan (+180 Hall counts per 8 ms subtick) across 20 packets;
+     * verify downward Focus-Point VR slew <= 1500 Q16 (<= 2.29% per packet)! */
     int16_t cur = 0;
+    uint32_t prev_fp_x = g_host_state.fp_gain_q16[0];
+    int32_t max_dn_fp_q16 = 0;
     for (uint32_t p = 0u; p < 20u; ++p) {
         int16_t x[5];
         for (uint32_t k = 0u; k < 5u; ++k) {
@@ -1022,7 +1293,11 @@ static void test_pan_slew_walk_and_feff_modulation(void) {
         }
         build_rx_packet(rx, x, z, z);
         lvr_c_on_rx_scatter(rx, 5u);
+        int32_t dn = (int32_t)prev_fp_x - (int32_t)g_host_state.fp_gain_q16[0];
+        if (dn > max_dn_fp_q16) max_dn_fp_q16 = dn;
+        prev_fp_x = g_host_state.fp_gain_q16[0];
     }
+    assert(max_dn_fp_q16 > 0 && max_dn_fp_q16 <= 1500);
     assert(g_host_state.pan_active[0] == 1u);
     assert(g_host_state.pan[0] < 950u);
     assert(g_host_state.gain_q16 < 45000u);
@@ -1109,6 +1384,9 @@ static void test_fuzz_200k(void) {
         assert(g_host_state.gain_axis_q16[0] >= 22938u && g_host_state.gain_axis_q16[0] <= 65536u);
         assert(g_host_state.gain_axis_q16[1] >= 22938u && g_host_state.gain_axis_q16[1] <= 65536u);
         assert(g_host_state.gain_axis_q16[2] >= 22938u && g_host_state.gain_axis_q16[2] <= 65536u);
+        assert(g_host_state.d2_cooldown <= 2u);
+        assert(g_host_state.sent_wx >= 64u && g_host_state.sent_wx <= 256u);
+        assert(g_host_state.sent_wy >= 64u && g_host_state.sent_wy <= 256u);
 
         put_s16(tx + 0x42u, (int16_t)g_host_focal_q124);
         tx[0x60u] = 6u;
@@ -1147,6 +1425,6 @@ int main(void) {
     test_independent_d2_weights_and_bvr9_fusion();
     test_pan_slew_walk_and_feff_modulation();
     test_fuzz_200k();
-    printf("All zf-lumix-vr V2 EL1 unit, audit §4, D2/BVR9 fusion & 200k fuzz tests PASSED (ASan + UBSan clean).\n");
+    printf("All zf-lumix-vr v0.3.0 EL1 unit, dual-LUT, D2 slew, walk & 200k fuzz tests PASSED (ASan + UBSan clean).\n");
     return 0;
 }

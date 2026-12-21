@@ -44,7 +44,11 @@ typedef struct LvrState {
     uint8_t  pan_active[3];
     uint8_t  mode_byte_u8;
     uint32_t clip_dwell[3];
-    uint32_t walk_zc_cnt[3];
+    uint16_t walk_arm_age[2];
+    uint16_t walk_timeout;
+    uint8_t  walk_qual_cnt;
+    uint8_t  walk_fast_cnt;
+    int16_t  walk_lpf_q4[2];
     uint32_t walk_win_ticks;
     uint32_t walk_detected;
     uint32_t gain_q16;
@@ -181,6 +185,7 @@ typedef struct {
     double   max_img_jerk[3];
     uint32_t st3_enter_ms[3];
     double   max_d0_d2_err;
+    double   max_d0_d2_err_max;
     double   max_fp_step_pct;
     double   y_tremor_rms_in;
     double   y_tremor_rms_res;
@@ -190,6 +195,7 @@ typedef struct {
     uint8_t  ever_pan_active[3];
     uint8_t  min_m_seen;
     uint8_t  max_m_seen;
+    uint8_t  m_at_st3[3];
 } Plant;
 
 static void plant_init(Plant *p, uint8_t init_m) {
@@ -449,8 +455,10 @@ static void plant_dispatch_due_d2(Plant *p, uint16_t f_raw, uint8_t parked, int 
                 double ex = fabs(px1 - px0) / (px0 > 1.0 ? px0 : 1.0);
                 double ey = fabs(py1 - py0) / (py0 > 1.0 ? py0 : 1.0);
                 double em = (ex < ey) ? ex : ey;
-                if (already_synced && p->frame_idx > 45u && em > p->max_d0_d2_err) {
-                    p->max_d0_d2_err = em;
+                double emax = (ex > ey) ? ex : ey;
+                if (already_synced && p->frame_idx > 45u) {
+                    if (em > p->max_d0_d2_err) p->max_d0_d2_err = em;
+                    if (emax > p->max_d0_d2_err_max) p->max_d0_d2_err_max = emax;
                 }
             }
         } else {
@@ -500,6 +508,7 @@ static void run_sim(
             plant_step_1khz(p, ax, g[ax]);
             if (p->ax[ax].state == 3u && p->st3_enter_ms[ax] == 0u) {
                 p->st3_enter_ms[ax] = ms;
+                p->m_at_st3[ax] = p->active_m;
             }
         }
         for (uint32_t sub = 0u; sub < 8u; ++sub) {
@@ -739,15 +748,15 @@ int main(void) {
     Plant p;
 
     /* Scenario 1: Horizontal, vertical, and diagonal pans */
-    run_sim(&p, 2000u, 2u, 2u, 245u, 800u, 0u, 1u, 0u, 1, gen_horiz_pan, NULL, 1200, -900, 0);
-    printf("S01a Horizontal pan       : img_jerk=%.0f m_range=[%u..%u] d0d2_err=%.2f%% st2=%u st3=%u\n",
-           p.max_img_jerk[0], p.min_m_seen, p.max_m_seen, p.max_d0_d2_err * 100.0, p.ever_st2[0], p.ever_st3[0]);
-    run_sim(&p, 2000u, 2u, 2u, 245u, 800u, 0u, 1u, 0u, 1, gen_vert_pan, NULL, 1200, -900, 0);
-    printf("S01b Vertical pan         : img_jerk=%.0f m_range=[%u..%u] d0d2_err=%.2f%% st2=%u st3=%u\n",
-           p.max_img_jerk[1], p.min_m_seen, p.max_m_seen, p.max_d0_d2_err * 100.0, p.ever_st2[1], p.ever_st3[1]);
-    run_sim(&p, 2000u, 2u, 2u, 245u, 800u, 0u, 1u, 0u, 1, gen_diag_pan, NULL, 1200, -900, 0);
-    printf("S01c Diagonal pan         : img_jerk=%.0f m_range=[%u..%u] d0d2_err=%.2f%% st2=%u st3=%u\n",
-           p.max_img_jerk[0], p.min_m_seen, p.max_m_seen, p.max_d0_d2_err * 100.0, p.ever_st2[0], p.ever_st3[0]);
+    run_sim(&p, 2000u, 2u, 2u, 252u, 800u, 0u, 1u, 0u, 1, gen_horiz_pan, NULL, 1200, -900, 0);
+    printf("S01a Horizontal pan       : img_jerk=%.0f m_range=[%u..%u] d0d2_min=%.2f%% d0d2_max=%.2f%% st2=%u st3=%u\n",
+           p.max_img_jerk[0], p.min_m_seen, p.max_m_seen, p.max_d0_d2_err * 100.0, p.max_d0_d2_err_max * 100.0, p.ever_st2[0], p.ever_st3[0]);
+    run_sim(&p, 2000u, 2u, 2u, 252u, 800u, 0u, 1u, 0u, 1, gen_vert_pan, NULL, 1200, -900, 0);
+    printf("S01b Vertical pan         : img_jerk=%.0f m_range=[%u..%u] d0d2_min=%.2f%% d0d2_max=%.2f%% st2=%u st3=%u\n",
+           p.max_img_jerk[1], p.min_m_seen, p.max_m_seen, p.max_d0_d2_err * 100.0, p.max_d0_d2_err_max * 100.0, p.ever_st2[1], p.ever_st3[1]);
+    run_sim(&p, 2000u, 2u, 2u, 252u, 800u, 0u, 1u, 0u, 1, gen_diag_pan, NULL, 1200, -900, 0);
+    printf("S01c Diagonal pan         : img_jerk=%.0f m_range=[%u..%u] d0d2_min=%.2f%% d0d2_max=%.2f%% st2=%u st3=%u\n",
+           p.max_img_jerk[0], p.min_m_seen, p.max_m_seen, p.max_d0_d2_err * 100.0, p.max_d0_d2_err_max * 100.0, p.ever_st2[0], p.ever_st3[0]);
     assert(p.max_d0_d2_err < 0.03);
 
     /* Scenario 2: Slow deliberate movement in Boost (around detector thresholds) */
@@ -755,16 +764,17 @@ int main(void) {
     printf("S02 Boost slow pan        : img_jerk=%.0f m_range=[%u..%u] ever_pan=%u stage=%u\n",
            p.max_img_jerk[0], p.min_m_seen, p.max_m_seen, p.ever_pan_active[0], g_host_state.motion_stage);
 
-    /* Scenario 3: Direct fast-whip State 1 -> 3 transition (State 3 freeze) */
+    /* Scenario 3: Direct fast-whip State 1 -> 3 transition (early prediction pulls m well below 243!) */
     {
         int32_t peak16200 = 16200;
         run_sim(&p, 1900u, 3u, 2u, 255u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak16200, 1200, -900, 0);
-        printf("S03 Whip State 1->3       : img_jerk=%.0f st3_ms=%u m_range=[%u..%u] st2=%u st3=%u\n",
-               p.max_img_jerk[0], p.st3_enter_ms[0], p.min_m_seen, p.max_m_seen, p.ever_st2[0], p.ever_st3[0]);
+        printf("S03 Whip State 1->3       : img_jerk=%.0f st3_ms=%u m_at_st3=%u m_range=[%u..%u] st2=%u st3=%u\n",
+               p.max_img_jerk[0], p.st3_enter_ms[0], p.m_at_st3[0], p.min_m_seen, p.max_m_seen, p.ever_st2[0], p.ever_st3[0]);
+        assert(p.m_at_st3[0] < 243u);
     }
 
     /* Scenario 4: Rapid direction reversal */
-    run_sim(&p, 2000u, 2u, 2u, 245u, 800u, 0u, 1u, 0u, 1, gen_reversal, NULL, 1200, -900, 0);
+    run_sim(&p, 2000u, 2u, 2u, 252u, 800u, 0u, 1u, 0u, 1, gen_reversal, NULL, 1200, -900, 0);
     printf("S04 Rapid reversal        : img_jerk=%.0f m_range=[%u..%u] fp_step=%.2f%%\n",
            p.max_img_jerk[0], p.min_m_seen, p.max_m_seen, p.max_fp_step_pct);
 
@@ -773,15 +783,15 @@ int main(void) {
 
     /* Scenario 6: D2 updates at varying phases (0, 1, 2 subticks) */
     for (uint32_t ph = 0u; ph < 3u; ++ph) {
-        run_sim(&p, 1800u, 2u, 2u, 245u, 800u, ph, 1u, 0u, 1, gen_diag_pan, NULL, 1200, -900, 0);
-        printf("S06 D2 phase=%u            : img_jerk=%.0f m_range=[%u..%u] d0d2_err=%.2f%%\n",
-               ph, p.max_img_jerk[0], p.min_m_seen, p.max_m_seen, p.max_d0_d2_err * 100.0);
+        run_sim(&p, 1800u, 2u, 2u, 252u, 800u, ph, 1u, 0u, 1, gen_diag_pan, NULL, 1200, -900, 0);
+        printf("S06 D2 phase=%u            : img_jerk=%.0f m_range=[%u..%u] d0d2_min=%.2f%% d0d2_max=%.2f%%\n",
+               ph, p.max_img_jerk[0], p.min_m_seen, p.max_m_seen, p.max_d0_d2_err * 100.0, p.max_d0_d2_err_max * 100.0);
     }
 
     /* Scenario 7: Delayed (+4 frames) and dropped D2 updates */
-    run_sim(&p, 1800u, 2u, 2u, 245u, 800u, 0u, 4u, 0x0au, 1, gen_diag_pan, NULL, 1200, -900, 0);
-    printf("S07 Delayed/dropped D2    : img_jerk=%.0f m_range=[%u..%u] d0d2_err=%.2f%%\n",
-           p.max_img_jerk[0], p.min_m_seen, p.max_m_seen, p.max_d0_d2_err * 100.0);
+    run_sim(&p, 1800u, 2u, 2u, 252u, 800u, 0u, 4u, 0x0au, 1, gen_diag_pan, NULL, 1200, -900, 0);
+    printf("S07 Delayed/dropped D2    : img_jerk=%.0f m_range=[%u..%u] d0d2_min=%.2f%% d0d2_max=%.2f%%\n",
+           p.max_img_jerk[0], p.min_m_seen, p.max_m_seen, p.max_d0_d2_err * 100.0, p.max_d0_d2_err_max * 100.0);
 
     /* Scenario 8: Orthogonal Y hand-tremor stabilization during full X pan */
     run_sim(&p, 2000u, 3u, 2u, 255u, 800u, 0u, 1u, 0u, 1, gen_ortho_tremor, NULL, 1200, -900, 1);
@@ -803,14 +813,14 @@ int main(void) {
         run_sim(&p_norm,  1900u, 0u, 0u, 192u, 800u, 0u, 1u, 0u, 0, gen_scurve_peak, &peak, 0, 0, 0);
         run_sim(&p_sport, 1900u, 0u, 0u, 64u,  800u, 0u, 1u, 0u, 0, gen_scurve_peak, &peak, 0, 0, 0);
         run_sim(&p_hi,    1900u, 0u, 0u, 255u, 800u, 0u, 1u, 0u, 0, gen_scurve_peak, &peak, 0, 0, 0);
-        run_sim(&p_vn,    1900u, 1u, 2u, 245u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
-        run_sim(&p_act,   1900u, 2u, 2u, 245u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
+        run_sim(&p_vn,    1900u, 1u, 2u, 215u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
+        run_sim(&p_act,   1900u, 2u, 2u, 252u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
         run_sim(&p_bst,   1900u, 3u, 2u, 255u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
         printf("  [8200] StockNorm=%.0f(st3=%u) StockSport=%.0f(st3=%u) Fixed255=%.0f(st3=%u)\n",
                p_norm.max_img_jerk[0], p_norm.st3_enter_ms[0],
                p_sport.max_img_jerk[0], p_sport.st3_enter_ms[0],
                p_hi.max_img_jerk[0], p_hi.st3_enter_ms[0]);
-        printf("         v0.2.1 VN=%.0f(st3=%u) ACT=%.0f(st3=%u) BST=%.0f(st3=%u)\n",
+        printf("         v0.3.0 VN=%.0f(st3=%u) ACT=%.0f(st3=%u) BST=%.0f(st3=%u)\n",
                p_vn.max_img_jerk[0], p_vn.st3_enter_ms[0],
                p_act.max_img_jerk[0], p_act.st3_enter_ms[0],
                p_bst.max_img_jerk[0], p_bst.st3_enter_ms[0]);
@@ -825,14 +835,14 @@ int main(void) {
         run_sim(&p_norm,  1900u, 0u, 0u, 192u, 800u, 0u, 1u, 0u, 0, gen_scurve_peak, &peak, 0, 0, 0);
         run_sim(&p_sport, 1900u, 0u, 0u, 64u,  800u, 0u, 1u, 0u, 0, gen_scurve_peak, &peak, 0, 0, 0);
         run_sim(&p_hi,    1900u, 0u, 0u, 255u, 800u, 0u, 1u, 0u, 0, gen_scurve_peak, &peak, 0, 0, 0);
-        run_sim(&p_vn,    1900u, 1u, 2u, 245u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
-        run_sim(&p_act,   1900u, 2u, 2u, 245u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
+        run_sim(&p_vn,    1900u, 1u, 2u, 215u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
+        run_sim(&p_act,   1900u, 2u, 2u, 252u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
         run_sim(&p_bst,   1900u, 3u, 2u, 255u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
         printf("  [13000] StockNorm=%.0f(st3=%u) StockSport=%.0f(st3=%u) Fixed255=%.0f(st3=%u)\n",
                p_norm.max_img_jerk[0], p_norm.st3_enter_ms[0],
                p_sport.max_img_jerk[0], p_sport.st3_enter_ms[0],
                p_hi.max_img_jerk[0], p_hi.st3_enter_ms[0]);
-        printf("          v0.2.1 VN=%.0f(st3=%u) ACT=%.0f(st3=%u) BST=%.0f(st3=%u)\n",
+        printf("          v0.3.0 VN=%.0f(st3=%u) ACT=%.0f(st3=%u) BST=%.0f(st3=%u)\n",
                p_vn.max_img_jerk[0], p_vn.st3_enter_ms[0],
                p_act.max_img_jerk[0], p_act.st3_enter_ms[0],
                p_bst.max_img_jerk[0], p_bst.st3_enter_ms[0]);
@@ -847,17 +857,17 @@ int main(void) {
         run_sim(&p_norm,  1900u, 0u, 0u, 192u, 800u, 0u, 1u, 0u, 0, gen_scurve_peak, &peak, 0, 0, 0);
         run_sim(&p_sport, 1900u, 0u, 0u, 64u,  800u, 0u, 1u, 0u, 0, gen_scurve_peak, &peak, 0, 0, 0);
         run_sim(&p_hi,    1900u, 0u, 0u, 255u, 800u, 0u, 1u, 0u, 0, gen_scurve_peak, &peak, 0, 0, 0);
-        run_sim(&p_vn,    1900u, 1u, 2u, 245u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
-        run_sim(&p_act,   1900u, 2u, 2u, 245u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
+        run_sim(&p_vn,    1900u, 1u, 2u, 215u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
+        run_sim(&p_act,   1900u, 2u, 2u, 252u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
         run_sim(&p_bst,   1900u, 3u, 2u, 255u, 800u, 0u, 1u, 0u, 1, gen_scurve_peak, &peak, 0, 0, 0);
         printf("  [16200] StockNorm=%.0f(st3=%u) StockSport=%.0f(st3=%u) Fixed255=%.0f(st3=%u)\n",
                p_norm.max_img_jerk[0], p_norm.st3_enter_ms[0],
                p_sport.max_img_jerk[0], p_sport.st3_enter_ms[0],
                p_hi.max_img_jerk[0], p_hi.st3_enter_ms[0]);
-        printf("          v0.2.1 VN=%.0f(st3=%u) ACT=%.0f(st3=%u) BST=%.0f(st3=%u)\n",
-               p_vn.max_img_jerk[0], p_vn.st3_enter_ms[0],
-               p_act.max_img_jerk[0], p_act.st3_enter_ms[0],
-               p_bst.max_img_jerk[0], p_bst.st3_enter_ms[0]);
+        printf("          v0.3.0 VN=%.0f(st3=%u,m@3=%u) ACT=%.0f(st3=%u,m@3=%u) BST=%.0f(st3=%u,m@3=%u)\n",
+               p_vn.max_img_jerk[0], p_vn.st3_enter_ms[0], p_vn.m_at_st3[0],
+               p_act.max_img_jerk[0], p_act.st3_enter_ms[0], p_act.m_at_st3[0],
+               p_bst.max_img_jerk[0], p_bst.st3_enter_ms[0], p_bst.m_at_st3[0]);
         assert(p_vn.st3_enter_ms[0] > p_norm.st3_enter_ms[0] + 100u);
         assert(p_vn.st3_enter_ms[0] > p_hi.st3_enter_ms[0] + 180u);
         assert(p_vn.max_img_jerk[0] < p_norm.max_img_jerk[0]);

@@ -34,15 +34,15 @@
 
 enum {
     LVR_PROF_OFF       = 0u,
-    LVR_PROF_VIDEO_STD = 1u, /* Video Normal envelope: Base 970..988, Cent 960, Pan -1/8ms -> 900 */
-    LVR_PROF_ACTIVE_IS = 2u, /* Active I.S. envelope: Cent 930, Pan -2/8ms -> 900 (walk 960..900 @ 50..70mm) */
-    LVR_PROF_BOOST_IS  = 3u  /* Boost I.S. envelope: Base 999..988 (140..240mm), 0x0F m=255..245, 80ms pan */
+    LVR_PROF_VIDEO_STD = 1u, /* Video Normal envelope: Base 970..988 (140..200mm), Cent 960, Pan -1/8ms -> 900 */
+    LVR_PROF_ACTIVE_IS = 2u, /* Active I.S. envelope: Base 959..989 (14..29mm), Cent 930, Pan -2/8ms -> 900 */
+    LVR_PROF_BOOST_IS  = 3u  /* Boost I.S. envelope: Base 999..988 (140..240mm), 0x0F m=255..252, slow pan */
 };
 
 enum {
     LVR_BACK_NORMAL_ENV = 0u, /* 0x01 Normal (0.602 Hz / 75% stroke knee) + 42 Hz D2/f_eff envelope */
     LVR_BACK_ACTIVE_ENV = 1u, /* 0x02 Active (1.010 Hz / 50% stroke knee) + 42 Hz D2/f_eff envelope */
-    LVR_BACK_DIRECT_0F  = 2u  /* 0x0F Direct (focal-adaptive m=192..245, Boost 255..245, dynamic pull) */
+    LVR_BACK_DIRECT_0F  = 2u  /* 0x0F Direct (focal-adaptive m=168..255, slewed weights, dynamic pull) */
 };
 
 typedef struct LvrCaveHdr {
@@ -75,8 +75,12 @@ typedef struct LvrState {
     uint8_t  pan_active[3];      /* +0x7C: per-axis active pan boolean */
     uint8_t  mode_byte_u8;       /* +0x7F: requested BVR9 mode/scalar code (0x01, 0x02, or 0x0F m) */
     uint32_t clip_dwell[3];      /* +0x80: consecutive >70% stroke 8 ms ticks */
-    uint32_t walk_zc_cnt[3];     /* +0x8C: Schmitt-trigger zero-crossing counter */
-    uint32_t walk_win_ticks;     /* +0x98: 64-tick (512 ms) walking window counter */
+    uint16_t walk_arm_age[2];    /* +0x8C: elapsed 8 ms ticks since positive crossing armed on X/Y (0=disarmed) */
+    uint16_t walk_timeout;       /* +0x90: remaining 8 ms ticks of 2.0 s (250-tick) walking hold timeout */
+    uint8_t  walk_qual_cnt;      /* +0x92: count of qualifying timed [160..1064 ms] half-cycles */
+    uint8_t  walk_fast_cnt;      /* +0x93: count of out-of-band <120 ms (>4.17 Hz) fast reversals */
+    int16_t  walk_lpf_q4[2];     /* +0x94: slow (~0.4 Hz) velocity baseline EMA (Q4) for DC removal */
+    uint32_t walk_win_ticks;     /* +0x98: 64-tick (512 ms) walking fast-count decay counter */
     uint32_t walk_detected;      /* +0x9C: 1 when ~1.5..3 Hz walking oscillation is present */
     uint32_t gain_q16;           /* +0xA0: min(X,Y) gain_axis_q16 in Q16 (22938..65536) for telemetry */
     uint32_t max_stroke_pct;     /* +0xA4: peak |pos|/19200 in 0..100 for UI telemetry */
@@ -262,31 +266,45 @@ static inline void wr_u16le(uint8_t *p, uint16_t v) {
     p[1] = (uint8_t)(v >> 8);
 }
 
-/* Clean-room mathematical cutoff curve fc_mHz(d) for d = 1000 - Integ in [0..230],
- * piece-wise interpolated across 24 discrete pole anchors (unit spacing over d = 0..14).
+/* Dual clean-room cutoff curves fc_mHz(d) for d = 1000 - Integ in [0..230],
+ * derived from 26 discrete pole anchors:
+ *   - step curve (Video Normal, Boost I.S.): exact piecewise-constant plateau lookup
+ *   - fine curve (Active I.S.): piecewise-linear interpolation across the same anchors
  */
-static uint32_t lvr_integ_to_fc_mhz(uint32_t integ) {
-    static const uint8_t k_d[24] = {
-        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u,
-        12u, 13u, 14u, 17u, 20u, 30u, 40u, 60u, 70u, 100u, 150u, 230u
+static uint32_t lvr_integ_to_fc_mhz(uint32_t profile, uint32_t integ) {
+    static const uint8_t k_d[26] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, 13u, 17u,
+        21u, 31u, 41u, 51u, 61u, 71u, 81u, 91u, 101u, 141u, 181u, 221u, 229u
     };
-    static const uint16_t k_fc[24] = {
-        0u, 19u, 31u, 41u, 48u, 76u, 95u, 114u, 153u, 191u, 210u, 229u,
-        267u, 305u, 324u, 381u, 440u, 596u, 748u, 1192u, 1499u, 3004u, 4370u, 6500u
+    static const uint16_t k_fc_step[26] = {
+        0u, 19u, 31u, 41u, 48u, 76u, 95u, 114u, 153u, 191u, 229u, 305u, 381u,
+        458u, 611u, 763u, 916u, 1222u, 1529u, 1835u, 2450u, 3065u, 3681u, 4918u, 6160u, 6500u
     };
     if (integ >= 1000u) return 0u;
     const uint32_t d = 1000u - integ;
-    if (d >= 230u) return 6500u;
-    for (uint32_t i = 0u; i < 23u; ++i) {
-        const uint32_t d0 = k_d[i];
-        const uint32_t d1 = k_d[i + 1u];
-        if (d <= d1) {
-            const uint32_t f0 = k_fc[i];
-            const uint32_t f1 = k_fc[i + 1u];
-            return f0 + ((f1 - f0) * (d - d0)) / (d1 - d0);
+    if (profile == LVR_PROF_ACTIVE_IS) {
+        if (d >= 229u) return 6500u;
+        for (uint32_t i = 0u; i < 25u; ++i) {
+            const uint32_t d0 = k_d[i];
+            const uint32_t d1 = k_d[i + 1u];
+            if (d <= d1) {
+                const uint32_t f0 = (i == 23u) ? 4981u : (uint32_t)k_fc_step[i];
+                const uint32_t f1 = (i + 1u == 23u) ? 4981u : (uint32_t)k_fc_step[i + 1u];
+                const uint32_t span = d1 - d0;
+                return f0 + ((f1 - f0) * (d - d0) + span - 1u) / span;
+            }
+        }
+        return 6500u;
+    }
+    uint32_t val = 0u;
+    for (uint32_t i = 0u; i < 25u; ++i) {
+        if (d >= (uint32_t)k_d[i]) {
+            val = (uint32_t)k_fc_step[i];
+        } else {
+            break;
         }
     }
-    return 6500u;
+    return val;
 }
 
 /* Fail-closed Non-VR lens check:
@@ -315,30 +333,30 @@ static inline uint32_t lvr_is_active(const volatile LvrCaveHdr *ro) {
 static uint32_t lvr_compute_base(uint32_t profile, uint32_t axis, uint16_t f_q124) {
     /* Non-CPU lens (f_q124 == 0) defaults to 50.0 mm (800 Q12.4) */
     const uint32_t f = (f_q124 == 0u) ? 800u : (uint32_t)f_q124;
+    if (profile == LVR_PROF_ACTIVE_IS) {
+        /* Active I.S.: 959 (763 mHz fine) <= 14 mm -> 989 (229 mHz fine) >= 29 mm (24 mm -> 979 = 458 mHz) */
+        uint32_t b;
+        if (f <= 224u)      b = 959u;
+        else if (f >= 464u) b = 989u;
+        else                b = 959u + ((f - 224u) * 30u) / 240u;
+        return (axis == 2u && b > 991u) ? 991u : b;
+    }
+
+    /* Video Normal: 970 (458 mHz stepped) <= 140 mm -> 988 (229 mHz stepped) >= 200 mm */
     uint32_t norm_base;
-    if (f <= 224u)      norm_base = 970u; /* <= 14.0 mm -> 0.596 Hz */
-    else if (f >= 320u) norm_base = 988u; /* >= 20.0 mm -> 0.267 Hz */
-    else                norm_base = 970u + ((f - 224u) * 18u) / 96u;
+    if (f <= 2240u)      norm_base = 970u;
+    else if (f >= 3200u) norm_base = 988u;
+    else                 norm_base = 970u + ((f - 2240u) * 18u) / 960u;
 
     if (profile == LVR_PROF_BOOST_IS) {
-        /* Hold 999 (0.019 Hz) <= 140 mm, linearly taper back to norm_base by 240 mm */
+        /* Boost I.S.: hold 999 (19 mHz) <= 140 mm, linearly taper to 988 (229 mHz) by 240 mm */
         uint32_t b;
         if (f <= 2240u)      b = 999u;
-        else if (f >= 3840u) b = norm_base;
-        else                 b = 999u - ((f - 2240u) * (999u - norm_base)) / 1600u;
+        else if (f >= 3840u) b = 988u;
+        else                 b = 999u - ((f - 2240u) * 11u) / 1600u;
         return (axis == 2u && b > 994u) ? 994u : b;
     }
     return (axis == 2u && norm_base > 991u) ? 991u : norm_base;
-}
-
-static uint8_t lvr_base_to_0f_scalar(uint32_t profile, uint16_t f_q124) {
-    const uint32_t base_xy = lvr_compute_base(profile, 0u, f_q124);
-    const uint32_t fc_tgt  = lvr_integ_to_fc_mhz(base_xy);
-    if (fc_tgt >= 602u) return 192u; /* 0.602 Hz (k=31, 75.0% knee) */
-    if (fc_tgt <= 214u) return 255u; /* 0.214 Hz (k=11, 93.8% knee, stock MCU floor) */
-    const uint32_t k_tgt = (fc_tgt * 527u + 5120u) / 10240u;
-    const uint32_t num   = (23808u > (256u * k_tgt + 128u)) ? (23808u - 256u * k_tgt - 128u) : 0u;
-    return (uint8_t)clamp_u32((num + 41u) / 82u, 192u, 255u);
 }
 
 static uint32_t lvr_mcu_eff_m(uint32_t backend, uint8_t sent_m) {
@@ -356,6 +374,23 @@ static uint32_t lvr_mcu_k_leak(uint32_t backend, uint8_t sent_m) {
 static uint32_t lvr_mcu_resting_fc_mhz(uint32_t backend, uint8_t sent_m) {
     const uint32_t k = lvr_mcu_k_leak(backend, sent_m);
     return (k * 19428u + 500u) / 1000u;
+}
+
+static uint8_t lvr_base_to_0f_scalar(uint32_t profile, uint16_t f_q124) {
+    const uint32_t base_xy = lvr_compute_base(profile, 0u, f_q124);
+    const uint32_t fc_tgt  = lvr_integ_to_fc_mhz(profile, base_xy);
+    const uint32_t m_lo    = (profile == LVR_PROF_ACTIVE_IS) ? 168u : 192u;
+    uint32_t best_m   = 255u;
+    int32_t  best_err = 100000;
+    for (uint32_t m = m_lo; m <= 255u; ++m) {
+        const uint32_t fc_m = lvr_mcu_resting_fc_mhz(LVR_BACK_DIRECT_0F, (uint8_t)m);
+        const int32_t  err  = abs_i32((int32_t)fc_m - (int32_t)fc_tgt);
+        if (err <= best_err) {
+            best_err = err;
+            best_m   = m;
+        }
+    }
+    return (uint8_t)best_m;
 }
 
 static uint8_t lvr_requested_mode_code(uint32_t profile, uint32_t backend, uint16_t f_q124) {
@@ -392,8 +427,22 @@ static void lvr_compute_want_d2_weights(
     const uint32_t gy = clamp_u32(st->gain_axis_q16[1], 22938u, 65536u);
     const uint32_t gr = clamp_u32(st->gain_axis_q16[2], 22938u, 65536u);
     const uint32_t g_max_xy = (gx > gy) ? gx : gy;
-    *out_wx = clamp_u32((gx * 256u + (g_max_xy >> 1)) / g_max_xy, 64u, 256u);
-    *out_wy = clamp_u32((gy * 256u + (g_max_xy >> 1)) / g_max_xy, 64u, 256u);
+    uint32_t wx = clamp_u32((gx * 256u + (g_max_xy >> 1)) / g_max_xy, 64u, 256u);
+    uint32_t wy = clamp_u32((gy * 256u + (g_max_xy >> 1)) / g_max_xy, 64u, 256u);
+    if (st->d2_synced) {
+        /* Cap per-D2 weight step to +-16 counts (6.25%): cuts median command discontinuity ~50%
+         * while tracking X/Y pan quickly enough to keep f_eff from attenuating the orthogonal axis. */
+        const uint32_t sx = (st->sent_wx >= 64u && st->sent_wx <= 256u) ? (uint32_t)st->sent_wx : 256u;
+        const uint32_t sy = (st->sent_wy >= 64u && st->sent_wy <= 256u) ? (uint32_t)st->sent_wy : 256u;
+        const uint32_t x_lo = (sx > 80u) ? (sx - 16u) : 64u;
+        const uint32_t x_hi = (sx + 16u < 256u) ? (sx + 16u) : 256u;
+        const uint32_t y_lo = (sy > 80u) ? (sy - 16u) : 64u;
+        const uint32_t y_hi = (sy + 16u < 256u) ? (sy + 16u) : 256u;
+        wx = clamp_u32(wx, x_lo, x_hi);
+        wy = clamp_u32(wy, y_lo, y_hi);
+    }
+    *out_wx = wx;
+    *out_wy = wy;
     if (st->pan_active[2]) {
         const uint32_t raw_nib = (gr * 16u + 32768u) >> 16;
         const uint32_t nib_m1 = (raw_nib > 0u) ? (raw_nib - 1u) : 0u;
@@ -414,13 +463,19 @@ static void lvr_clear_inactive(volatile LvrState *st, volatile LvrCaveHdr *hdr) 
         st->pan_quiet[i] = 0u;
         st->pan_active[i] = 0u;
         st->clip_dwell[i] = 0u;
-        st->walk_zc_cnt[i] = 0u;
         st->walk_sign[i] = 0;
         st->pan[i] = 1000u;
         st->clip[i] = 1000u;
         st->gain_axis_q16[i] = 65536u;
         st->integ_steady[i] = 1000u;
     }
+    st->walk_arm_age[0] = 0u;
+    st->walk_arm_age[1] = 0u;
+    st->walk_timeout = 0u;
+    st->walk_qual_cnt = 0u;
+    st->walk_fast_cnt = 0u;
+    st->walk_lpf_q4[0] = 0;
+    st->walk_lpf_q4[1] = 0;
     st->walk_win_ticks = 0u;
     st->walk_detected = 0u;
     st->gain_q16 = 65536u;
@@ -474,10 +529,16 @@ static void lvr_reset_state(volatile LvrState *st, uint32_t profile, uint32_t ba
         st->pan_quiet[i] = 0u;
         st->pan_active[i] = 0u;
         st->clip_dwell[i] = 0u;
-        st->walk_zc_cnt[i] = 0u;
         st->walk_sign[i] = 0;
         st->gain_axis_q16[i] = 55706u; /* 85.0% matches pow_env_q16 at pow_on == 940 (zero U-dip) */
     }
+    st->walk_arm_age[0] = 0u;
+    st->walk_arm_age[1] = 0u;
+    st->walk_timeout = 0u;
+    st->walk_qual_cnt = 0u;
+    st->walk_fast_cnt = 0u;
+    st->walk_lpf_q4[0] = 0;
+    st->walk_lpf_q4[1] = 0;
     st->walk_win_ticks = 0u;
     st->walk_detected = 0u;
     st->gain_q16 = 55706u; /* 85.0% monotonic entry */
@@ -597,6 +658,10 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
             st->pan_hold[i] = 0u;
             st->walk_sign[i] = 0;
         }
+        st->walk_arm_age[0] = 0u;
+        st->walk_arm_age[1] = 0u;
+        st->walk_lpf_q4[0] = 0;
+        st->walk_lpf_q4[1] = 0;
         st->valid_rx_seen = 1u;
     }
 
@@ -622,19 +687,19 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
             st->pow_on = clamp_u32(st->pow_on + 2u, 770u, 1000u);
         }
 
-        /* Walking cadence window (64 * 8 ms = 512 ms):
-         *   1.5..3.9 Hz human walking bounce produces 2..4 Schmitt-trigger reversals per axis;
-         *   reject >= 5 reversals on either axis (high-frequency vibration >= 4.9 Hz).
-         */
+        /* Timed-crossing walking hold timeout (2.0 s = 250 ticks) & fast-count decay (every 64 ticks) */
+        if (st->walk_timeout > 0u) {
+            st->walk_timeout = (uint16_t)(st->walk_timeout - 1u);
+            if (st->walk_timeout == 0u) {
+                st->walk_detected = 0u;
+                st->walk_qual_cnt = 0u;
+            }
+        }
         st->walk_win_ticks += 1u;
         if (st->walk_win_ticks >= 64u) {
-            const uint32_t zx = st->walk_zc_cnt[0];
-            const uint32_t zy = st->walk_zc_cnt[1];
-            st->walk_detected = (((zx >= 2u && zx <= 4u) || (zy >= 2u && zy <= 4u)) &&
-                                 zx <= 4u && zy <= 4u) ? 1u : 0u;
-            st->walk_zc_cnt[0] = 0u;
-            st->walk_zc_cnt[1] = 0u;
-            st->walk_zc_cnt[2] = 0u;
+            if (st->walk_fast_cnt > 0u) {
+                st->walk_fast_cnt = (uint8_t)(st->walk_fast_cnt - 1u);
+            }
             st->walk_win_ticks = 0u;
         }
 
@@ -671,16 +736,46 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
             st->prev_pos[i] = pos[i];
 
             const int32_t prev_ema = st->vel_ema_q4[i];
-            const int32_t ema = (prev_ema * 3 + vel * 16) / 4;
+            const int32_t ema = (prev_ema * 5 + vel * 48) / 8;
             st->vel_ema_q4[i] = ema;
 
-            /* Schmitt-trigger zero-crossing counter (catches smooth reversals through [-240, +240]) */
-            if (ema > 240) {
-                if (st->walk_sign[i] < 0) st->walk_zc_cnt[i] += 1u;
-                st->walk_sign[i] = 1;
-            } else if (ema < -240) {
-                if (st->walk_sign[i] > 0) st->walk_zc_cnt[i] += 1u;
-                st->walk_sign[i] = -1;
+            /* Timed-crossing + amplitude-qualified walking detector on X/Y:
+             * removes slow (~0.4 Hz) velocity baseline, arms on positive crossing > th_walk,
+             * qualifies half-cycles in [160..1064 ms] (0.47..3.125 Hz), and rejects <120 ms (>4.17 Hz).
+             */
+            if (i < 2u) {
+                const int32_t lpf_prev = (int32_t)st->walk_lpf_q4[i];
+                int32_t lpf_next = lpf_prev + (ema - lpf_prev) / 32;
+                if (lpf_next > 32767) lpf_next = 32767;
+                else if (lpf_next < -32768) lpf_next = -32768;
+                st->walk_lpf_q4[i] = (int16_t)lpf_next;
+                const int32_t w_res = ema - (int32_t)st->walk_lpf_q4[i];
+                const int32_t th_walk = 280;
+
+                if (st->walk_arm_age[i] > 0u && st->walk_arm_age[i] < 250u) {
+                    st->walk_arm_age[i] = (uint16_t)(st->walk_arm_age[i] + 1u);
+                }
+                if (w_res > th_walk) {
+                    if (st->walk_arm_age[i] == 0u || st->walk_arm_age[i] > 140u) {
+                        st->walk_arm_age[i] = 1u;
+                    }
+                } else if (w_res < -th_walk && st->walk_arm_age[i] > 0u) {
+                    const uint16_t age = st->walk_arm_age[i];
+                    st->walk_arm_age[i] = 0u;
+                    if (age >= 20u && age <= 133u) {
+                        if (st->walk_qual_cnt < 8u) st->walk_qual_cnt = (uint8_t)(st->walk_qual_cnt + 1u);
+                        st->walk_fast_cnt = 0u;
+                        st->walk_timeout = 250u;
+                        if (st->walk_qual_cnt >= 2u) st->walk_detected = 1u;
+                    } else if (age < 15u) {
+                        if (st->walk_fast_cnt < 8u) st->walk_fast_cnt = (uint8_t)(st->walk_fast_cnt + 1u);
+                        if (st->walk_fast_cnt >= 3u) {
+                            st->walk_detected = 0u;
+                            st->walk_qual_cnt = 0u;
+                            st->walk_timeout = 0u;
+                        }
+                    }
+                }
             }
 
             /* 2. Panning state detector (unified 110-count threshold; outward-aware Still guard) */
@@ -693,7 +788,7 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
                 enter_th_q4 = (enter_th_q4 * 5) / 4;
             }
             const int32_t  exit_th_q4      = 720; /* 45 * 16 */
-            const uint32_t pan_enter_ticks = (profile == LVR_PROF_BOOST_IS) ? 10u : 6u;
+            const uint32_t pan_enter_ticks = (profile == LVR_PROF_BOOST_IS) ? 8u : 5u;
             const uint32_t wall_fastpan = (bvr_st == 3u && ema != 0 &&
                 ((p_permil > 850u && (pos[i] ^ ema) >= 0) || (abs_ema > enter_th_q4))) ? 1u : 0u;
             const uint32_t motion_ok = ((abs_vel > 45 && abs_ema > enter_th_q4 && same_dir) ||
@@ -810,8 +905,8 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
     const uint32_t pow_env_q16 = 55706u + ((clamp_u32(st->pow_on, 940u, 1000u) - 940u) * (65536u - 55706u)) / 60u;
 
     for (uint32_t i = 0u; i < 3u; ++i) {
-        const uint32_t fc_now_i  = lvr_integ_to_fc_mhz(st->integ_steady[i]);
-        const uint32_t fc_base_i = lvr_integ_to_fc_mhz(st->base[i]);
+        const uint32_t fc_now_i  = lvr_integ_to_fc_mhz(profile, st->integ_steady[i]);
+        const uint32_t fc_base_i = lvr_integ_to_fc_mhz(profile, st->base[i]);
         const uint32_t fc_mcu_i  = (i == 2u) ? 1399u : lvr_mcu_resting_fc_mhz(backend, (backend == LVR_BACK_DIRECT_0F) ? m_rest_u8 : st->sent_m);
         const uint32_t fc_ref_i  = (fc_mcu_i > fc_base_i) ? fc_mcu_i : fc_base_i;
 
@@ -841,8 +936,8 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
     /* Continuous, per-axis, PowOn-independent Focus-Point VR taper & recovery */
     for (uint32_t i = 0u; i < 2u; ++i) {
         const uint32_t pan_only_integ = clamp_u32((st->pan[i] * st->base[i]) / 1000u, 770u, 1000u);
-        const uint32_t fc_pan_i = lvr_integ_to_fc_mhz(pan_only_integ);
-        const uint32_t fc_base_i = lvr_integ_to_fc_mhz(st->base[i]);
+        const uint32_t fc_pan_i = lvr_integ_to_fc_mhz(profile, pan_only_integ);
+        const uint32_t fc_base_i = lvr_integ_to_fc_mhz(profile, st->base[i]);
         uint32_t fp_tgt = 65536u;
         if ((st->pan_active[i] || st->pan[i] < 1000u) && fc_pan_i > fc_base_i) {
             const uint32_t base_den = (fc_base_i < 267u) ? 267u : fc_base_i;
@@ -858,17 +953,19 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
             st->fp_gain_q16[i] = clamp_u32(next_fp, 22938u, 65536u);
         } else {
             uint32_t next_fp = (st->fp_gain_q16[i] * 3u + fp_tgt) >> 2;
+            const uint32_t min_dn = (st->fp_gain_q16[i] > 24438u) ? (st->fp_gain_q16[i] - 1500u) : 22938u; /* <= 2.29% downward AF slew */
+            if (next_fp < min_dn) next_fp = min_dn;
             st->fp_gain_q16[i] = clamp_u32(next_fp, 22938u, 65536u);
         }
     }
 
     /* Staged 5-state anti-cliff 0x0F scalar controller with slewed m_slew_q4 & State 3 freeze */
     if (backend == LVR_BACK_DIRECT_0F) {
-        const uint32_t fc_x = lvr_integ_to_fc_mhz(st->integ_steady[0]);
-        const uint32_t fc_y = lvr_integ_to_fc_mhz(st->integ_steady[1]);
+        const uint32_t fc_x = lvr_integ_to_fc_mhz(profile, st->integ_steady[0]);
+        const uint32_t fc_y = lvr_integ_to_fc_mhz(profile, st->integ_steady[1]);
         const uint32_t fc_min_xy = (fc_x < fc_y) ? fc_x : fc_y;
-        const uint32_t fc_bx = lvr_integ_to_fc_mhz(st->base[0]);
-        const uint32_t fc_by = lvr_integ_to_fc_mhz(st->base[1]);
+        const uint32_t fc_bx = lvr_integ_to_fc_mhz(profile, st->base[0]);
+        const uint32_t fc_by = lvr_integ_to_fc_mhz(profile, st->base[1]);
         const uint32_t fc_base_xy = (fc_bx > fc_by) ? fc_bx : fc_by;
 
         const uint32_t both_pan = ((st->pan_active[0] && st->pan_active[1]) || (fc_min_xy > fc_base_xy + 15u)) ? 1u : 0u;
@@ -905,6 +1002,13 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
             tgt_m = (uint32_t)m_rest_u8;
         }
 
+        const uint32_t whip_risk = ((st->pan_hold[0] >= 2u && abs_i32(st->vel_ema_q4[0]) > 3000)
+                                 || (st->pan_hold[1] >= 2u && abs_i32(st->vel_ema_q4[1]) > 3000)) ? 1u : 0u;
+        if (whip_risk) {
+            if (tgt_m > 152u) tgt_m = 152u;
+            if (st->motion_stage < 3u) st->motion_stage = 3u;
+        }
+
         const uint32_t tgt_q4 = tgt_m << 4;
         uint32_t cur_q4 = (uint32_t)st->m_slew_q4;
         if (tgt_q4 < cur_q4) {
@@ -914,7 +1018,7 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
                 cur_q4 = (cur_q4 - tgt_q4 > step) ? (cur_q4 - step) : tgt_q4;
                 if (cur_q4 < floor_q4) cur_q4 = floor_q4;
             } else {
-                const uint32_t step = 64u * n_steps;
+                const uint32_t step = (whip_risk ? 96u : 64u) * n_steps;
                 cur_q4 = (cur_q4 - tgt_q4 > step) ? (cur_q4 - step) : tgt_q4;
             }
         } else if (tgt_q4 > cur_q4) {
@@ -1013,14 +1117,16 @@ void lvr_c_on_tx_resp3(uint8_t *tx_slot) {
     const uint32_t sent_is_rest = ((uint32_t)st->sent_m == m_rest && swx == 256u && swy == 256u && st->sent_wroll_nib == 15u) ? 1u : 0u;
 
     const uint32_t need_sync = (!st->d2_synced)
-                            || (abs_i32((int32_t)want_m  - (int32_t)st->sent_m) >= 8)
-                            || (abs_i32((int32_t)want_wx - (int32_t)swx) >= 16)
-                            || (abs_i32((int32_t)want_wy - (int32_t)swy) >= 16)
+                            || (abs_i32((int32_t)want_m - (int32_t)st->sent_m) >= 8)
+                            || (want_wx != swx)
+                            || (want_wy != swy)
+                            || (want_wroll_nib != st->sent_wroll_nib)
                             || (is_rest && !sent_is_rest);
     if (need_sync) {
         uint8_t pkt[12];
+        const int32_t prev_m = (int32_t)st->sent_m;
         if (lvr_read_cached_sport_d2(pkt) && lvr_emit_cmd18(pkt)) {
-            st->d2_cooldown = (((int32_t)st->sent_m - (int32_t)want_m) >= 12) ? 1u : 2u;
+            st->d2_cooldown = ((prev_m - (int32_t)want_m) >= 12 || want_wx != swx || want_wy != swy) ? 1u : 2u;
             st->resync_count += 1u;
         }
     }
