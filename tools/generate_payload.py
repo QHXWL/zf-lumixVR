@@ -32,6 +32,11 @@ EXTRA_PREIMAGES: list[tuple[int, int, str]] = [
     (0x40E82D64, 0xF81B0FFA, "BVRSVC ring-push 0x40E82D64"),
     (0x40177EEC, 0xD10203FF, "uITRON acre_cyc 0x40177EEC"),
     (0x40C002A0, 0x9100E000, "BVRSVC set_flg/iset_flg 0x40C002A0"),
+    (0x40178150, 0xD53B4228, "uITRON del_cyc 0x40178150"),
+    (0x401782F8, 0xD53B4229, "uITRON sta_cyc 0x401782F8"),
+    (0x40178618, 0xD53B4229, "uITRON stp_cyc 0x40178618"),
+    (0x40E80D60, 0xD29DF008, "BVRSVC BVR_RX_INC 0x40E80D60"),
+    (0x40E860B0, 0x72003C1F, "BVRSVC BVR_DLY_TSK 0x40E860B0"),
 ]
 
 
@@ -186,10 +191,24 @@ def main() -> None:
         "#define ZF_L3_OFF_DET_FLAGS       0xc8u",
         "#define ZF_L3_OFF_CADENCE_STOP    0xd8u",
         "#define ZF_L3_OFF_CYCID           0xdcu",
+        "#define ZF_L3_HDR_BYTES           320u",
         "#define ZF_L3_OFF_CYC_STATS       0xe0u",
         "#define ZF_L3_OFF_F8_BYPASS       0xe8u",
+        "#define ZF_L3_OFF_CYC_STATE_GEN   0x100u",
+        "#define ZF_L3_OFF_CYC_RETIRE_INFO 0x108u",
+        "#define ZF_L3_OFF_CYC_ERRS        0x110u",
+        "#define ZF_L3_OFF_LIVE_SPANS      0x118u",
+        "#define ZF_L3_OFF_ZERO_STREAK     0x11cu",
         "",
         "typedef struct { uint32_t va; uint32_t orig_w; uint32_t new_w; } ZfL3TextPatch;",
+        "typedef struct { uint32_t va; uint32_t orig_w; } ZfL3ExtraPreimage;",
+        "",
+        f"static const ZfL3ExtraPreimage zf_l3_extra_preimages[{len(EXTRA_PREIMAGES)}] = {{",
+    ]
+    for va, orig_w, desc in EXTRA_PREIMAGES:
+        lines.append(f"    {{ 0x{va:08x}u, 0x{orig_w:08x}u }}, /* {desc} */")
+    lines += [
+        "};",
         "",
         f"static const ZfL3TextPatch zf_l3_text_patches[{len(HOOK_SITES)}] = {{",
     ]

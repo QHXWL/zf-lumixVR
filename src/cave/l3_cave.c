@@ -54,8 +54,21 @@
 #define ZF_UITRON_ACRE_CYC_VA   UINT64_C(0x40177eec)
 #define ZF_UITRON_ACRE_PREIMAGE 0xd10203ffu /* sub sp, sp, #0x80 */
 #define ZF_UITRON_DEL_CYC_VA    UINT64_C(0x40178150)
+#define ZF_UITRON_DEL_PREIMAGE  0xd53b4228u /* mrs x8, daif */
 #define ZF_UITRON_STA_CYC_VA    UINT64_C(0x401782f8)
+#define ZF_UITRON_STA_PREIMAGE  0xd53b4229u /* mrs x9, daif */
 #define ZF_UITRON_STP_CYC_VA    UINT64_C(0x40178618)
+
+/* Explicit cyclic timer lifecycle states (hdr->cyc_state) */
+enum {
+    L3_CYC_IDLE     = 0u,
+    L3_CYC_ACTIVE   = 1u,
+    L3_CYC_RETIRING = 2u,
+    L3_CYC_FAILED   = 3u
+};
+
+#define L3_CYC_MAX_RETIRE_ATTEMPTS  8u
+#define L3_IO_MAX_BACKOFF           64u
 
 /* Stock BVR9 RX RAM VAs (verified against vr2110_010200.bi / bvr9_ram.bin) */
 #define BVR9_EMDM_CAL_ADDR      0x0a2eu /* 26 B: 0x0A2E..0x0A47 */
@@ -236,6 +249,17 @@ typedef struct L3CaveHdr {
     uint8_t  posture_ready;         /* +0xF6: live [0x0A02F69E10] (1=ICM-426xx valid) */
     uint8_t  posture_ori_raw;       /* +0xF7: live [0x0A02F69EB8] (0..4) */
     uint8_t  shadow_d7_tx[8];       /* +0xF8..+0xFF: preview D7 tx[4..11] (OBS-ONLY, 0 emitted!) */
+    /* +0x100..+0x13F: v0.4.1 verifiable cyclic retirement & per-axis live span diagnostics */
+    uint32_t cyc_state;             /* +0x100: L3_CYC_{IDLE,ACTIVE,RETIRING,FAILED} */
+    uint32_t cyc_gen;               /* +0x104: monotonic generation on cyc_state/cycid changes */
+    uint32_t cyc_retire_flags;      /* +0x108: bit0=del_confirmed, bit1=non_retryable */
+    uint32_t cyc_retire_attempts;   /* +0x10C: saturating del_cyc retry count */
+    int32_t  cyc_last_sta_err;      /* +0x110: last acre_cyc / sta_cyc error (0=OK) */
+    int32_t  cyc_last_del_err;      /* +0x114: last del_cyc error (0=OK) */
+    uint16_t live_span_x;           /* +0x118: live BVR9 RXslot+0x12 X dynamic span */
+    uint16_t live_span_y;           /* +0x11A: live BVR9 RXslot+0x2A Y dynamic span */
+    uint32_t zero_delta_streak;     /* +0x11C: consecutive all-zero D0 delta frames (diagnostic) */
+    uint32_t hdr_reserved[8];       /* +0x120..+0x13F: reserved zero (total 320 B) */
 } L3CaveHdr;
 
 typedef struct L3State {
@@ -321,9 +345,11 @@ typedef struct L3State {
     uint8_t  sup_g384_ms;
     uint32_t cb_us_rem;             /* Persistent 0..999 us fractional callback accumulator */
     int64_t  sup_g384_sum[3];
+    uint16_t io_backoff_cnt;        /* Remaining D0 ticks before next fallback F1/F2 retry */
+    uint16_t io_backoff_lim;        /* Current exponential backoff window (0,1,2,4..64) */
 } L3State;
 
-_Static_assert(sizeof(L3CaveHdr) == 256u, "L3CaveHdr must be 256 B");
+_Static_assert(sizeof(L3CaveHdr) == 320u, "L3CaveHdr must be 320 B");
 
 #ifdef ZF_L3_HOST
 extern L3CaveHdr g_host_hdr;
@@ -365,9 +391,11 @@ static inline int l3_bvrsvc_enqueue(uint32_t cmd, const void *pkt, uint32_t len,
     return g_host_enqueue_cb ? g_host_enqueue_cb(cmd, pkt, len, cb) : 0;
 }
 static inline int l3_bvrsvc_idle_for_d0(void) { return 1; }
-static inline int32_t l3_cyc_create_start(uint32_t period_ms) { (void)period_ms; return 1; }
-static inline void l3_cyc_stop_delete(int32_t cycid) { (void)cycid; }
+static inline int32_t l3_cyc_acre_raw(uint32_t period_ms) { (void)period_ms; return 1; }
+static inline int32_t l3_cyc_sta_raw(int32_t cycid) { (void)cycid; return 0; }
+static inline int32_t l3_cyc_del_raw(int32_t cycid) { (void)cycid; return 0; }
 static inline void l3_dmb_ishst(void) {}
+static inline void l3_clean_hdr_cyc(volatile L3CaveHdr *hdr) { (void)hdr; }
 #else
 extern void l3_cyc_isr(intptr_t exinf);
 
@@ -394,7 +422,8 @@ volatile L3CaveHdr l3_cave_hdr = {
     0u, 0u, 0u, 0u,
     0u, 770u, 0u, 0u, {0, 0, 0}, 1u, 0u,
     8u, 0u, 0u, 0, 0u, 0u, 0u, 800u, 0u,
-    {0, 0, 0}, 0u, 4u, {0u}
+    {0, 0, 0}, 0u, 4u, {0u},
+    L3_CYC_IDLE, 0u, 0u, 0u, 0, 0, 0u, 0u, 0u, {0u}
 };
 
 __attribute__((section(".state"), used, aligned(64)))
@@ -474,9 +503,9 @@ static inline int l3_bvrsvc_idle_for_d0(void) {
     return (head == tail) ? 1 : 0;
 }
 
-static inline int32_t l3_cyc_create_start(uint32_t period_ms) {
+static inline int32_t l3_cyc_acre_raw(uint32_t period_ms) {
     if (*(const volatile uint32_t *)(uintptr_t)ZF_UITRON_ACRE_CYC_VA != ZF_UITRON_ACRE_PREIMAGE) {
-        return 0;
+        return -41; /* E_OBJ */
     }
     L3Ccyc pk;
     pk.cycatr = 0u;
@@ -485,19 +514,38 @@ static inline int32_t l3_cyc_create_start(uint32_t period_ms) {
     pk.cychdr = (uint64_t)(uintptr_t)&l3_cyc_isr;
     pk.cyctim = period_ms;
     pk.cycphs = period_ms;
-    const int32_t id = ((l3_acre_cyc_fn)(uintptr_t)ZF_UITRON_ACRE_CYC_VA)(&pk);
-    if (id <= 0) return 0;
-    if (((l3_cyc_id_fn)(uintptr_t)ZF_UITRON_STA_CYC_VA)(id) != 0) {
-        ((l3_cyc_id_fn)(uintptr_t)ZF_UITRON_DEL_CYC_VA)(id);
-        return 0;
-    }
-    return id;
+    return ((l3_acre_cyc_fn)(uintptr_t)ZF_UITRON_ACRE_CYC_VA)(&pk);
 }
 
-static inline void l3_cyc_stop_delete(int32_t cycid) {
-    if (cycid <= 0) return;
-    ((l3_cyc_id_fn)(uintptr_t)ZF_UITRON_STP_CYC_VA)(cycid);
-    ((l3_cyc_id_fn)(uintptr_t)ZF_UITRON_DEL_CYC_VA)(cycid);
+static inline int32_t l3_cyc_sta_raw(int32_t cycid) {
+    if (*(const volatile uint32_t *)(uintptr_t)ZF_UITRON_STA_CYC_VA != ZF_UITRON_STA_PREIMAGE) {
+        return -41; /* E_OBJ */
+    }
+    return ((l3_cyc_id_fn)(uintptr_t)ZF_UITRON_STA_CYC_VA)(cycid);
+}
+
+static inline int32_t l3_cyc_del_raw(int32_t cycid) {
+    if (*(const volatile uint32_t *)(uintptr_t)ZF_UITRON_DEL_CYC_VA != ZF_UITRON_DEL_PREIMAGE) {
+        return -41; /* E_OBJ */
+    }
+    return ((l3_cyc_id_fn)(uintptr_t)ZF_UITRON_DEL_CYC_VA)(cycid);
+}
+
+/* Clean the two cache lines spanning cycid (+0xDC) and cyc_state..cyc_last_del_err (+0x100..+0x11F)
+ * to Point of Coherency so EL0 reads via g_cave_pa never observe stale dirty lines. */
+static inline void l3_clean_hdr_cyc(volatile L3CaveHdr *hdr) {
+    const uint64_t base = (uint64_t)(uintptr_t)hdr;
+    const uint64_t line0 = base + 0xc0u;
+    const uint64_t line1 = base + 0x100u;
+    __asm__ volatile(
+        "dmb ishst\n\t"
+        "dc cvac, %0\n\t"
+        "dc cvac, %1\n\t"
+        "dsb ish"
+        :
+        : "r"(line0), "r"(line1)
+        : "memory"
+    );
 }
 
 /* Exact match to stock EG 0x40C7D584: 24 MHz ARM generic timer cntpct_el0 / 24 = us. */
@@ -748,21 +796,24 @@ static uint32_t l3_focal_mm(uint16_t focal_q124) {
     return mm;
 }
 
+static uint32_t l3_lumix_normal_i(uint32_t mm) {
+    if (mm <= 140u) return 970u;
+    if (mm >= 200u) return 988u;
+    return 970u + ((mm - 140u) * 18u) / 60u;
+}
+
 static uint32_t l3_lumix_base_i(int eff_boost, int eff_walk, unsigned axis, uint32_t mm) {
     if (eff_boost) {
+        /* Exact S5M2X ordinary Boost curve: interpolates from 999 toward Normal(mm) across 140..240 mm. */
         if (mm <= 140u) return 999u;
-        if (mm <= 170u) return 999u - ((mm - 140u) * 6u) / 30u; /* 140..170mm->999..993 */
-        if (mm <= 200u) return 993u;
-        return 993u - ((mm - 200u) * 5u) / 40u; /* 200..240mm->993..988 */
+        const uint32_t norm = l3_lumix_normal_i(mm);
+        return 999u - ((999u - norm) * (mm - 140u)) / 100u;
     }
     if (eff_walk) {
         if (axis == 2u || mm >= 29u) return 989u;
         return 959u + (mm - 14u) * 2u; /* 14mm->959(763mHz), 24mm->979(458mHz), 29mm->989(229/381mHz) */
     }
-    /* Normal: all 3 axes follow focal curve 14..140mm->970(458mHz), 140..200mm->970..988 */
-    if (mm <= 140u) return 970u;
-    if (mm >= 200u) return 988u;
-    return 970u + ((mm - 140u) * 18u) / 60u;
+    return l3_lumix_normal_i(mm);
 }
 
 static uint32_t l3_popcount25(uint32_t m) {
@@ -838,20 +889,20 @@ static void l3_reset_lumix_sup(L3State *st, uint32_t prof, uint16_t focal_q124) 
 }
 
 static void l3_reset_shadow_r6(volatile L3CaveHdr *hdr, L3State *st,
-                               int seed_x, int seed_y, int seed_r) {
-    const int sp = (int)clamp_span(hdr->span);
+                               int seed_x, int seed_y, int seed_r,
+                               int span_x, int span_y) {
     zero_bytes((uint8_t *)&st->planner, (uint32_t)sizeof(st->planner));
-    st->planner.Lx = sp;
-    st->planner.Ly = sp;
+    st->planner.Lx = span_x;
+    st->planner.Ly = span_y;
     st->planner.roll_slope = hdr->cal_slope;
     st->planner.roll_bias  = hdr->cal_bias;
     st->planner.roll_span  = (int)hdr->cal_cap;
     st->planner.roll_enabled = 1;
 
-    int sx = cap_signed(seed_x, sp);
-    int sy = cap_signed(seed_y, sp);
+    int sx = cap_signed(seed_x, span_x);
+    int sy = cap_signed(seed_y, span_y);
     int sr = cap_signed(seed_r, safe_roll_bound(sx, sy, hdr->cal_slope, hdr->cal_bias, (int)hdr->cal_cap));
-    if (!fits_xy_rx(sx, sy, sp, sp) || !actuators_fit(sx, sy, sr)) {
+    if (!fits_xy_rx(sx, sy, span_x, span_y) || !actuators_fit(sx, sy, sr)) {
         sx = 0; sy = 0; sr = 0;
     }
     st->planner.m[0].x = sx; st->planner.m[0].previous_position = sx; st->planner.m[0].prior = sx * 65536;
@@ -1007,7 +1058,7 @@ static void l3_step_lumix_detectors_8ms(L3State *st, const int32_t g384[3]) {
 __attribute__((noinline))
 static void l3_step_lumix_8ms(L3State *st, uint32_t prof, uint16_t focal_q124,
                               const int32_t g384[3], const int32_t pos[3],
-                              int span, uint32_t fc[3][3]) {
+                              int span_x, int span_y, uint32_t fc[3][3]) {
     /* 0. Always step Lumix walking + tripod + zero-offset detectors for telemetry & Auto mode */
     l3_step_lumix_detectors_8ms(st, g384);
 
@@ -1103,7 +1154,7 @@ static void l3_step_lumix_8ms(L3State *st, uint32_t prof, uint16_t focal_q124,
         }
 
         const uint32_t base = l3_lumix_base_i(eff_boost, eff_walk, i, mm);
-        const int lim = (i < 2u) ? span : 12000;
+        const int lim = (i == 0u) ? span_x : (i == 1u) ? span_y : 12000;
         const int64_t ap = (pos[i] < 0) ? -(int64_t)pos[i] : (int64_t)pos[i];
         const int64_t sp64 = (lim > 0) ? (ap * 1000LL) / (int64_t)lim : 0LL;
         const int stroke_pct = (sp64 > 1000LL) ? 1000 : (int)sp64;
@@ -1292,6 +1343,12 @@ static void l3_step_acquisition(volatile L3CaveHdr *hdr, L3State *st,
         if (st->io_inflight >= 2u) {
             return; /* Hard cap: never build up BVRSVC ring if hardware stopped completing */
         }
+        /* Bounded exponential backoff on consecutive BVRSVC rejections (avoids 125 Hz F1 storm
+         * when peer is offline/stubbed, while still re-probing periodically for recovery). */
+        if (st->io_backoff_cnt > 0u) {
+            st->io_backoff_cnt--;
+            return;
+        }
         if (!st->cal_f2_tried) {
             if (l3_submit_f2(hdr, st, BVR9_EMDM_CAL_ADDR, BVR9_EMDM_CAL_LEN, 0)) {
                 st->io_stage = L3_IO_CAL_F2_WAIT;
@@ -1444,9 +1501,15 @@ void l3_c_on_io_done(uint32_t mapped_cmd, const uint32_t *res) {
         }
         hdr->io_fail_count++;
         hdr->fault_mask |= L3_FLT_IO_REJECT;
+        st->io_backoff_lim = (st->io_backoff_lim == 0u)
+                                 ? 1u
+                                 : (uint16_t)min2((int)L3_IO_MAX_BACKOFF, (int)st->io_backoff_lim * 2);
+        st->io_backoff_cnt = st->io_backoff_lim;
         l3_reset_io(hdr, st);
         return;
     }
+    st->io_backoff_cnt = 0u;
+    st->io_backoff_lim = 0u;
     l3_step_acquisition(hdr, st, hdr->mode, l3_now_us(), 1);
 }
 
@@ -1471,7 +1534,7 @@ static int l3_trim_rx_end_zero(int cur, int goal, int rx_ticks) {
 /* Verify EVERY intermediate 125 us receiver tick stays strictly inside coupled XY octagon,
  * translation-dependent Roll headroom, and 3-actuator ±19200 limits. */
 static int l3_rx_segment_ok(const int cur[3], const int goal[3], int rx_ticks,
-                            int span, int16_t roll_slope, uint16_t roll_bias, uint16_t roll_cap) {
+                            int span_x, int span_y, int16_t roll_slope, uint16_t roll_bias, uint16_t roll_cap) {
     int p[3] = { cur[0], cur[1], cur[2] };
     int spd[3];
     for (int i = 0; i < 3; i++) {
@@ -1486,7 +1549,7 @@ static int l3_rx_segment_ok(const int cur[3], const int goal[3], int rx_ticks,
             else if (d < -spd[i]) p[i] -= spd[i];
             else                  p[i]  = goal[i];
         }
-        if (!fits_xy_rx(p[0], p[1], span, span)) return 0;
+        if (!fits_xy_rx(p[0], p[1], span_x, span_y)) return 0;
         const int rlim = safe_roll_bound(p[0], p[1], roll_slope, roll_bias, (int)roll_cap);
         if (abs(p[2]) > rlim) return 0;
         if (!actuators_fit(p[0], p[1], p[2])) return 0;
@@ -1498,11 +1561,11 @@ static int l3_rx_segment_ok(const int cur[3], const int goal[3], int rx_ticks,
  * mechanical envelope and final tick velocity is 0 (0 coupled violations, 0 boundary reversals). */
 __attribute__((noinline))
 static void l3_guard_rx_segment(const int cur[3], int goal[3], int rx_ticks,
-                                int span, int16_t roll_slope, uint16_t roll_bias, uint16_t roll_cap) {
+                                int span_x, int span_y, int16_t roll_slope, uint16_t roll_bias, uint16_t roll_cap) {
     for (int i = 0; i < 3; i++) {
         goal[i] = l3_trim_rx_end_zero(cur[i], goal[i], rx_ticks);
     }
-    if (l3_rx_segment_ok(cur, goal, rx_ticks, span, roll_slope, roll_bias, roll_cap)) return;
+    if (l3_rx_segment_ok(cur, goal, rx_ticks, span_x, span_y, roll_slope, roll_bias, roll_cap)) return;
 
     /* Phase A: cap any outward-moving XY axis speed step-by-step (preserves ~99.9% of stroke!) */
     int cand[3] = { goal[0], goal[1], goal[2] };
@@ -1515,7 +1578,7 @@ static void l3_guard_rx_segment(const int cur[3], int goal[3], int rx_ticks,
                 const int md = (rx_ticks - 1) * s;
                 const int raw = (d > 0) ? (cur[i] + md) : (cur[i] - md);
                 cand[i] = l3_trim_rx_end_zero(cur[i], raw, rx_ticks);
-                if (l3_rx_segment_ok(cur, cand, rx_ticks, span, roll_slope, roll_bias, roll_cap)) {
+                if (l3_rx_segment_ok(cur, cand, rx_ticks, span_x, span_y, roll_slope, roll_bias, roll_cap)) {
                     goal[0] = cand[0]; goal[1] = cand[1]; goal[2] = cand[2];
                     return;
                 }
@@ -1533,7 +1596,7 @@ static void l3_guard_rx_segment(const int cur[3], int goal[3], int rx_ticks,
             const int raw = cur[i] + ((goal[i] - cur[i]) * mid) / 256;
             cand[i] = l3_trim_rx_end_zero(cur[i], raw, rx_ticks);
         }
-        if (l3_rx_segment_ok(cur, cand, rx_ticks, span, roll_slope, roll_bias, roll_cap)) {
+        if (l3_rx_segment_ok(cur, cand, rx_ticks, span_x, span_y, roll_slope, roll_bias, roll_cap)) {
             best[0] = cand[0]; best[1] = cand[1]; best[2] = cand[2];
             lo = mid;
         } else {
@@ -1544,9 +1607,89 @@ static void l3_guard_rx_segment(const int cur[3], int goal[3], int rx_ticks,
     goal[0] = best[0]; goal[1] = best[1]; goal[2] = best[2];
 }
 
+/* Verifiable direct del_cyc retirement (P0-01):
+ * Stock Nikon Zf del_cyc (0x40178150) atomically clears cycsta=0 and dequeues tmevtb under
+ * 0x0A04D6AD90 when active. Retaining cycid until E_OK(0) or E_NOEXS(-42) eliminates premature
+ * zero-ID acknowledgment AND avoids the stp_cyc-OK/del_cyc-fail wakeup-loss liveness trap. */
+static int l3_cyc_retire_step(volatile L3CaveHdr *hdr, L3State *st) {
+    const int32_t id = hdr->cycid;
+    if (id <= 0) {
+        st->active_cadence_ms = 0u;
+        hdr->cyc_retire_flags = 0u;
+        hdr->cyc_retire_attempts = 0u;
+        if (hdr->cyc_state != L3_CYC_IDLE) {
+            hdr->cyc_state = L3_CYC_IDLE;
+            hdr->cyc_gen++;
+            l3_clean_hdr_cyc(hdr);
+        }
+        return 1;
+    }
+    if (hdr->cyc_state == L3_CYC_FAILED && (hdr->cyc_retire_flags & 2u) != 0u) {
+        return 0; /* Non-retryable E_ID / E_OBJ latched; keep cycid owned */
+    }
+    if (hdr->cyc_state != L3_CYC_RETIRING) {
+        hdr->cyc_state = L3_CYC_RETIRING;
+        hdr->cyc_gen++;
+        l3_clean_hdr_cyc(hdr);
+    }
+    const int32_t rc = l3_cyc_del_raw(id);
+    hdr->cyc_last_del_err = rc;
+    if (rc == 0 || rc == -42) { /* E_OK or E_NOEXS: slot confirmed absent */
+        st->active_cadence_ms    = 0u;
+        hdr->cycid               = 0;
+        hdr->cyc_retire_flags    = 1u; /* del_confirmed */
+        hdr->cyc_retire_attempts = 0u;
+        hdr->cyc_state           = L3_CYC_IDLE;
+        hdr->cyc_gen++;
+        l3_clean_hdr_cyc(hdr);
+        return 1;
+    }
+    if (hdr->cyc_retire_attempts < 255u) hdr->cyc_retire_attempts++;
+    if (rc == -18 || rc == -41) { /* E_ID / E_OBJ: non-retryable */
+        hdr->cyc_retire_flags |= 2u;
+        hdr->cyc_state = L3_CYC_FAILED;
+    } else if (hdr->cyc_retire_attempts >= L3_CYC_MAX_RETIRE_ATTEMPTS) {
+        hdr->cyc_state = L3_CYC_FAILED;
+    }
+    hdr->cyc_gen++;
+    l3_clean_hdr_cyc(hdr);
+    return 0;
+}
+
+static int32_t l3_cyc_create_and_start(volatile L3CaveHdr *hdr, L3State *st, uint32_t period_ms) {
+    const int32_t id = l3_cyc_acre_raw(period_ms);
+    if (id <= 0) {
+        hdr->cyc_last_sta_err = id;
+        hdr->cyc_gen++;
+        l3_clean_hdr_cyc(hdr);
+        return 0;
+    }
+    const int32_t rc_sta = l3_cyc_sta_raw(id);
+    if (rc_sta != 0) {
+        hdr->cyc_last_sta_err = rc_sta;
+        hdr->cycid            = id;
+        hdr->cyc_retire_flags = 0u;
+        hdr->cyc_retire_attempts = 0u;
+        hdr->cyc_state        = L3_CYC_RETIRING;
+        hdr->cyc_gen++;
+        l3_clean_hdr_cyc(hdr);
+        (void)l3_cyc_retire_step(hdr, st);
+        return 0;
+    }
+    hdr->cyc_last_sta_err    = 0;
+    hdr->cyc_last_del_err    = 0;
+    hdr->cyc_retire_flags    = 0u;
+    hdr->cyc_retire_attempts = 0u;
+    st->active_cadence_ms    = (uint16_t)period_ms;
+    hdr->cycid               = id;
+    hdr->cyc_state           = L3_CYC_ACTIVE;
+    hdr->cyc_gen++;
+    l3_clean_hdr_cyc(hdr);
+    return id;
+}
+
 /* H1 (0x40E829C8): BVRSVC unused event bit-1 fast scheduler (zero locks held!).
- * Manages uITRON cyclic timer (8 ms / 125 Hz default, 4 ms / 250 Hz, or 0=Stock)
- * and pushes stock cmd 17 (D0 00, 304 us wire, 0 us guard, 0 ms sleep) when BVRSVC is idle. */
+ * Strictly restricted to L3_MODE_SHADOW_R6 (zero cyclic D0 load in CAL_PASSIVE or Stock). */
 void l3_c_on_bvrsvc_evt(uint32_t flgptn) {
     volatile L3CaveHdr *hdr = l3_hdr_rw();
     L3State *st = l3_state_rw();
@@ -1554,16 +1697,30 @@ void l3_c_on_bvrsvc_evt(uint32_t flgptn) {
 
     const uint32_t mode = hdr->mode;
     uint32_t cad = (uint32_t)hdr->cadence_ms;
-    if (cad != 0u && cad != 4u && cad != 8u) cad = 8u;
+    if (cad != 0u && cad != 4u && cad != 8u) cad = 0u;
+    /* Effective cadence is 0 unless actively running Shadow R6 with magic valid and no stop_req */
+    const int want_active = (hdr->magic == L3_MAGIC && hdr->stop_req == 0u &&
+                             mode == L3_MODE_SHADOW_R6 && cad != 0u);
 
-    /* Clean teardown on Off, stop_req, disarm, or Stock cadence */
-    if (hdr->magic != L3_MAGIC || hdr->stop_req != 0u || mode == L3_MODE_OFF || cad == 0u) {
+    /* Finish any pending retirement before touching timer state (never leak or duplicate!) */
+    if (hdr->cyc_state == L3_CYC_RETIRING) {
+        (void)l3_cyc_retire_step(hdr, st);
+        return;
+    }
+    if (!want_active) {
         if (hdr->cycid > 0) {
-            const int32_t old_id = hdr->cycid;
-            hdr->cycid = 0;
-            st->active_cadence_ms = 0u;
-            l3_dmb_ishst();
-            l3_cyc_stop_delete(old_id);
+            (void)l3_cyc_retire_step(hdr, st);
+        } else if (hdr->cyc_state != L3_CYC_IDLE) {
+            hdr->cyc_state = L3_CYC_IDLE;
+            hdr->cyc_gen++;
+            l3_clean_hdr_cyc(hdr);
+        }
+        return;
+    }
+    /* Never create a new timer while a prior timer failed to retire */
+    if (hdr->cyc_state == L3_CYC_FAILED) {
+        if ((hdr->cyc_retire_flags & 2u) == 0u && hdr->cycid > 0) {
+            (void)l3_cyc_retire_step(hdr, st);
         }
         return;
     }
@@ -1571,20 +1728,13 @@ void l3_c_on_bvrsvc_evt(uint32_t flgptn) {
     /* Only arm cyclic D0 polling after stock LV has completed >= 1 D0 (validates ECC0 cache). */
     if (hdr->tick_count == 0u) return;
 
-    if (hdr->cycid <= 0 || st->active_cadence_ms != (uint16_t)cad) {
+    if (hdr->cycid <= 0 || hdr->cyc_state != L3_CYC_ACTIVE || st->active_cadence_ms != (uint16_t)cad) {
         if (hdr->cycid > 0) {
-            const int32_t old_id = hdr->cycid;
-            hdr->cycid = 0;
-            st->active_cadence_ms = 0u;
-            l3_dmb_ishst();
-            l3_cyc_stop_delete(old_id);
+            if (!l3_cyc_retire_step(hdr, st)) {
+                return; /* Do NOT allocate replacement timer until old slot is confirmed deleted */
+            }
         }
-        const int32_t new_id = l3_cyc_create_start(cad);
-        if (new_id > 0) {
-            st->active_cadence_ms = (uint16_t)cad;
-            hdr->cycid = new_id;
-            l3_dmb_ishst();
-        }
+        (void)l3_cyc_create_and_start(hdr, st, cad);
         return;
     }
 
@@ -1604,18 +1754,25 @@ void l3_c_on_bvrsvc_evt(uint32_t flgptn) {
     }
 }
 
-/* H3 (0x40E86A84): V1 pre-TX f8 sleep filter (bypasses 5/20 ms DataFlash sleep ONLY for L3's
- * own RAM-window cmd 5/6 transactions; leaves all stock Nikon NV/Flash commands untouched). */
+/* H3 (0x40E86A84): V1 pre-TX f8 sleep filter (bypasses 5/20 ms DataFlash sleep STRICTLY for L3's
+ * own RAM-window cmd 5/6 transactions in Shadow R6; leaves calibration F2 0x0A2E and all stock
+ * Nikon NV/Flash commands completely untouched). */
 uint32_t l3_c_filter_v1_sleep(uint32_t f8_ms, uint64_t v1_ctx) {
     volatile L3CaveHdr *hdr = l3_hdr_rw();
-    if (!hdr || hdr->magic != L3_MAGIC || f8_ms == 0u) return f8_ms;
+    if (!hdr || hdr->magic != L3_MAGIC || hdr->mode != L3_MODE_SHADOW_R6 || f8_ms == 0u) return f8_ms;
     if (v1_ctx < L3_DRAM_MIN || v1_ctx + 0x160u > L3_DRAM_MAX) return f8_ms;
     const uint32_t cmd = *(const volatile uint32_t *)(uintptr_t)(v1_ctx + 0x140u);
     if (cmd != BVRSVC_CMD_F2_READ && cmd != BVRSVC_CMD_F1_WRITE) return f8_ms;
     const uint64_t pkt = *(const volatile uint64_t *)(uintptr_t)(v1_ctx + 0x150u);
     if (pkt < L3_DRAM_MIN || pkt + 0x40u > L3_DRAM_MAX) return f8_ms;
     const uint64_t cb = *(const volatile uint64_t *)(uintptr_t)(pkt + 0x38u);
-    if (cb >= L3_CAVE_VA && cb < L3_CAVE_VA + L3_CAVE_BYTES) {
+    if (cb != (uint64_t)(uintptr_t)&l3_c_on_io_done) return f8_ms;
+    const uint32_t addr = *(const volatile uint32_t *)(uintptr_t)(pkt + 0x04u);
+    const uint32_t len  = *(const volatile uint32_t *)(uintptr_t)(pkt + 0x08u);
+    const int is_ram_win =
+        (cmd == BVRSVC_CMD_F1_WRITE && addr == BVR9_F1_WIN_ADDR && len == 5u) ||
+        (cmd == BVRSVC_CMD_F2_READ  && addr == BVR9_F2_WIN_ADDR && len == 4u);
+    if (is_ram_win) {
         hdr->f8_bypass_cnt++;
         return 0u; /* TU4111 1000 us F1/F2 guard paces RAM-window turnaround */
     }
@@ -1648,7 +1805,10 @@ void l3_c_on_d0_done(const uint8_t *rxslot) {
     hdr->pan_state[2] = (uint8_t)(rxslot[0x40u] & 0x0fu);
     const int16_t rx_span_x = rd_s16_le(rxslot + 0x12u);
     const int16_t rx_span_y = rd_s16_le(rxslot + 0x2au);
-    hdr->live_span_xy = (rx_span_x > 0) ? (uint16_t)rx_span_x : 0u;
+    hdr->live_span_x  = (rx_span_x > 0) ? (uint16_t)rx_span_x : 0u;
+    hdr->live_span_y  = (rx_span_y > 0) ? (uint16_t)rx_span_y : 0u;
+    hdr->live_span_xy = (rx_span_x > 0 && rx_span_y > 0)
+                            ? (uint16_t)min2((int)rx_span_x, (int)rx_span_y) : 0u;
     hdr->last_hall[0] = rd_s16_le(rxslot + 0x14u);
     hdr->last_hall[1] = rd_s16_le(rxslot + 0x2cu);
     hdr->last_hall[2] = rd_s16_le(rxslot + 0x44u);
@@ -1662,6 +1822,11 @@ void l3_c_on_d0_done(const uint8_t *rxslot) {
         rd_s16_le(rxslot + 0x24u),
         rd_s16_le(rxslot + 0x3cu)
     };
+    if (d_gyro[0] == 0 && d_gyro[1] == 0 && d_gyro[2] == 0 && d_tgt[0] == 0 && d_tgt[1] == 0) {
+        if (hdr->zero_delta_streak < 0xffffffffu) hdr->zero_delta_streak++;
+    } else {
+        hdr->zero_delta_streak = 0u;
+    }
 
     uint8_t hmask = 0u;
     if (hdr->last_hall[0] != -32768) hmask |= 1u;
@@ -1697,6 +1862,8 @@ void l3_c_on_d0_done(const uint8_t *rxslot) {
         hdr->det_ref_off[2] = 0;
         st->io_stage = L3_IO_IDLE;
         st->io_kick_pending = 0u;
+        st->io_backoff_cnt = 0u;
+        st->io_backoff_lim = 0u;
         st->shadow_start_tick = 0u;
         st->fast_d0_primed = 0u;
         st->active_mode = mode;
@@ -1726,6 +1893,12 @@ void l3_c_on_d0_done(const uint8_t *rxslot) {
         use_fast_d0 = 1;
         hdr->state_flags |= (L3_FLG_FAST_D0_GYRO | L3_FLG_MEAS_VALID);
         hdr->fault_mask  &= ~(L3_FLT_STALE_GYRO | L3_FLT_EPOCH_MISMATCH);
+        /* Clear stale IO_REJECT only on fresh non-zero fast-D0 recovery with no in-flight F1/F2 */
+        if (st->io_inflight == 0u && hdr->zero_delta_streak == 0u) {
+            hdr->fault_mask &= ~L3_FLT_IO_REJECT;
+            st->io_backoff_cnt = 0u;
+            st->io_backoff_lim = 0u;
+        }
         hdr->inter_axis_skew_ticks = 0u;
         hdr->inter_axis_skew_us    = 0u;
         if (hdr->cb_dt_us > 0u) hdr->frame_period_us = hdr->cb_dt_us;
@@ -1792,18 +1965,43 @@ void l3_c_on_d0_done(const uint8_t *rxslot) {
         return;
     }
 
+    /* Effective asymmetric XY travel bounds (P1-03): when live fast-D0 is active, strictly enforce
+     * min(configured_span, live_rx_span_x/y); keep Roll limit independent (cal_slope/bias/cap). */
+    const int span_x = use_fast_d0 ? min2((int)span, (int)rx_span_x) : (int)span;
+    const int span_y = use_fast_d0 ? min2((int)span, (int)rx_span_y) : (int)span;
+
     /* 5. Shadow R6 execution (pure RAM simulation; ZERO physical D7 output!) */
     if ((hdr->state_flags & L3_FLG_SHADOW_RUN) == 0u ||
         st->active_mode != mode || st->active_span != span ||
         st->active_profile != hdr->profile) {
         hdr->fault_mask &= ~L3_FLT_R6_ERR;
+        st->io_backoff_cnt = 0u;
+        st->io_backoff_lim = 0u;
         const int hx = (hmask & 1u) ? (int)hdr->last_hall[0] : 0;
         const int hy = (hmask & 2u) ? (int)hdr->last_hall[1] : 0;
         const int hr = (hmask & 4u) ? (int)hdr->last_hall[2] : 0;
-        l3_reset_shadow_r6(hdr, st, hx, hy, hr);
+        l3_reset_shadow_r6(hdr, st, hx, hy, hr, span_x, span_y);
         st->active_mode    = mode;
         st->active_span    = span;
         st->active_profile = hdr->profile;
+    } else if (st->planner.Lx != span_x || st->planner.Ly != span_y) {
+        /* Dynamic live span change: tighten/relax XY planner limits without resetting supervisory
+         * detectors; if existing position exceeds tightened bound, project safely inward. */
+        st->planner.Lx = span_x;
+        st->planner.Ly = span_y;
+        if (!fits_xy_rx(st->planner.m[0].x, st->planner.m[1].x, span_x, span_y)) {
+            int px = cap_signed(st->planner.m[0].x, span_x);
+            int py = cap_signed(st->planner.m[1].x, span_y);
+            if (!fits_xy_rx(px, py, span_x, span_y)) {
+                px = (px * 7) / 10;
+                py = (py * 7) / 10;
+                if (!fits_xy_rx(px, py, span_x, span_y)) { px = 0; py = 0; }
+            }
+            st->planner.m[0].x = px; st->planner.m[0].v = 0; st->planner.m[0].previous_position = px;
+            st->planner.m[1].x = py; st->planner.m[1].v = 0; st->planner.m[1].previous_position = py;
+            st->sim_rx_pos[0] = px;  st->sim_rx_v[0] = 0;
+            st->sim_rx_pos[1] = py;  st->sim_rx_v[1] = 0;
+        }
     }
 
     /* Exact microsecond-preserving callback accumulator (0 ms drift across arbitrary fractional jitter) */
@@ -1875,7 +2073,7 @@ void l3_c_on_d0_done(const uint8_t *rxslot) {
                 st->sup_g384_sum[i] = 0;
             }
             st->sup_g384_ms = 0u;
-            l3_step_lumix_8ms(st, hdr->profile, cur_focal, sup_g, cur_pos, (int)span, st->last_fc);
+            l3_step_lumix_8ms(st, hdr->profile, cur_focal, sup_g, cur_pos, span_x, span_y, st->last_fc);
         }
         st->sup_ms_rem = (uint8_t)((st->sup_ms_rem + 1u) & 7u);
         if (st->planner.sample >= 2400) st->planner.sample = 0;
@@ -1911,7 +2109,7 @@ void l3_c_on_d0_done(const uint8_t *rxslot) {
     const int rx_ticks = sub_ms * 8;
     int rx_cur[3]  = { st->sim_rx_pos[0], st->sim_rx_pos[1], st->sim_rx_pos[2] };
     int rx_goal[3] = { st->planner.m[0].x, st->planner.m[1].x, st->planner.m[2].x };
-    l3_guard_rx_segment(rx_cur, rx_goal, rx_ticks, (int)span,
+    l3_guard_rx_segment(rx_cur, rx_goal, rx_ticks, span_x, span_y,
                         hdr->cal_slope, hdr->cal_bias, hdr->cal_cap);
 
     uint8_t d7_step[3] = { 2u, 2u, 1u };

@@ -353,37 +353,37 @@ static void test_lumix_supervisor_focals_and_pan(void) {
     /* 1. Active wide-angle focal ramp: 14mm -> 763, 24mm -> 458, 50mm -> 229/381/381 */
     memset(&st, 0, sizeof(st));
     l3_reset_lumix_sup(&st, L3_PROF_ACTIVE, 14u * 16u);
-    l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 14u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 14u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(fc[0][0] == 763u && fc[0][1] == 763u && fc[0][2] == 763u);
 
     l3_reset_lumix_sup(&st, L3_PROF_ACTIVE, 24u * 16u);
-    l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 24u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 24u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(fc[0][0] == 458u && fc[0][1] == 458u && fc[0][2] == 458u);
 
     l3_reset_lumix_sup(&st, L3_PROF_ACTIVE, 50u * 16u);
-    l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 50u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 50u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(fc[0][0] == 229u && fc[0][1] == 381u && fc[0][2] == 381u);
 
     /* 2. Boost stage 1/2 <= 983 cap + Roll <= 994 cap + 240mm taper (exact arm.txt match) */
     l3_reset_lumix_sup(&st, L3_PROF_BOOST, 50u * 16u);
-    l3_step_lumix_8ms(&st, L3_PROF_BOOST, 50u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_BOOST, 50u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(fc[0][0] == 19u && fc[0][1] == 381u && fc[0][2] == 381u);
     assert(fc[2][0] == 95u && fc[2][1] == 381u && fc[2][2] == 381u); /* Roll 994 -> 95 mHz */
 
     l3_reset_lumix_sup(&st, L3_PROF_BOOST, 200u * 16u);
-    l3_step_lumix_8ms(&st, L3_PROF_BOOST, 200u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_BOOST, 200u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(fc[0][0] == 114u && fc[2][0] == 114u && fc[0][1] == 381u);
 
     l3_reset_lumix_sup(&st, L3_PROF_BOOST, 240u * 16u);
-    l3_step_lumix_8ms(&st, L3_PROF_BOOST, 240u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_BOOST, 240u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(fc[0][0] == 229u && fc[2][0] == 229u && fc[0][1] == 381u);
 
     /* 2b. Normal Roll follows focal curve (14mm->458, 200mm->229/381) + Active Roll = 989 (229/381) */
     l3_reset_lumix_sup(&st, L3_PROF_NORMAL, 14u * 16u);
-    l3_step_lumix_8ms(&st, L3_PROF_NORMAL, 14u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_NORMAL, 14u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(fc[0][0] == 458u && fc[2][0] == 458u);
     l3_reset_lumix_sup(&st, L3_PROF_ACTIVE, 14u * 16u);
-    l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 14u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 14u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(fc[0][0] == 763u && fc[2][0] == 229u && fc[2][1] == 381u);
 
     /* 2c. Exact Fine LUT (0/229 mismatches vs lut.csv: d=181->4981, d=180->4949, d=100->3004, d=40->748) */
@@ -397,16 +397,16 @@ static void test_lumix_supervisor_focals_and_pan(void) {
     int32_t roll50[3] = { 0, 0, 6000 }; /* 50% of 12000 -> no centering */
     int32_t roll80[3] = { 0, 0, 9600 }; /* 80% of 12000 -> half-way from 60% to 100% -> 965 */
     l3_reset_lumix_sup(&st, L3_PROF_NORMAL, 50u * 16u);
-    l3_step_lumix_8ms(&st, L3_PROF_NORMAL, 50u * 16u, zero3, roll50, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_NORMAL, 50u * 16u, zero3, roll50, 19200, 19200, fc);
     assert(st.sup_prev_i[2] == 970u);
-    l3_step_lumix_8ms(&st, L3_PROF_NORMAL, 50u * 16u, zero3, roll80, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_NORMAL, 50u * 16u, zero3, roll80, 19200, 19200, fc);
     assert(st.sup_prev_i[2] == 965u);
 
     /* 2e. Extreme INT32_MAX / INT32_MIN moving-average & pos stroke: zero signed overflow UB! */
     int32_t ext_hi[3] = { 2147483647, -2147483647 - 1, 2147483647 };
     l3_reset_lumix_sup(&st, L3_PROF_NORMAL, 50u * 16u);
     for (int s = 0; s < 20; s++) {
-        l3_step_lumix_8ms(&st, L3_PROF_NORMAL, 50u * 16u, ext_hi, ext_hi, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_NORMAL, 50u * 16u, ext_hi, ext_hi, 19200, 19200, fc);
     }
     assert(st.sup_pan_active[0] == 1u && st.sup_pan_active[1] == 1u && st.sup_pan_active[2] == 1u);
 
@@ -417,7 +417,7 @@ static void test_lumix_supervisor_focals_and_pan(void) {
     for (int m = 0; m < 3; m++) {
         l3_reset_lumix_sup(&st, L3_PROF_ACTIVE, (uint16_t)(test_mm[m] * 16u));
         for (int s = 0; s < 120; s++) {
-            l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, (uint16_t)(test_mm[m] * 16u), pan_xy, zero3, 19200, fc);
+            l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, (uint16_t)(test_mm[m] * 16u), pan_xy, zero3, 19200, 19200, fc);
         }
         assert(st.sup_pan_active[0] == 1u && st.sup_pan_active[1] == 1u);
         assert(st.sup_pan[0] == 900u && st.sup_pan[1] == exp_pan_y[m]);
@@ -427,7 +427,7 @@ static void test_lumix_supervisor_focals_and_pan(void) {
     int32_t rev_xy[3] = { -40000, -40000, 0 };
     int exited = 0;
     for (int s = 0; s < 20; s++) {
-        l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 50u * 16u, rev_xy, zero3, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 50u * 16u, rev_xy, zero3, 19200, 19200, fc);
         if (st.sup_pan_active[0] == 0u) exited = 1;
     }
     assert(exited == 1);
@@ -445,13 +445,13 @@ static void test_cohesive_lumix_detectors(void) {
     for (int k = 0; k < 200; k++) { /* 1.6 s of 2.0 Hz gait */
         double t = (double)k * 0.008;
         int32_t g[3] = { 0, (int32_t)(4000.0 * sin(2.0 * 3.141592653589793 * 2.0 * t)), 0 };
-        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, g, zero3, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, g, zero3, 19200, 19200, fc);
     }
     assert(st.det_walk == 1u && st.walk_events >= 2u && st.det_eff_mode == 1u); /* Auto -> Active */
 
     /* Release after >= 1992 ms of stillness */
     for (int k = 0; k < 260; k++) { /* 2080 ms */
-        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, zero3, zero3, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, zero3, zero3, 19200, 19200, fc);
     }
     assert(st.det_walk == 0u && st.walk_events == 0u);
 
@@ -460,7 +460,7 @@ static void test_cohesive_lumix_detectors(void) {
     for (int k = 0; k < 250; k++) {
         double t = (double)k * 0.008;
         int32_t g[3] = { (int32_t)(4000.0 * sin(2.0 * 3.141592653589793 * 4.5 * t)), 0, 0 };
-        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, g, zero3, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, g, zero3, 19200, 19200, fc);
     }
     assert(st.det_walk == 0u);
 
@@ -468,7 +468,7 @@ static void test_cohesive_lumix_detectors(void) {
     l3_reset_lumix_sup_ex(&st, L3_PROF_AUTO, 50u * 16u, 1000u, 1u);
     int32_t cpan[3] = { 6000, 0, 0 };
     for (int k = 0; k < 250; k++) {
-        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, cpan, zero3, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, cpan, zero3, 19200, 19200, fc);
     }
     assert(st.det_walk == 0u && st.sup_pan_active[0] == 1u);
 
@@ -477,7 +477,7 @@ static void test_cohesive_lumix_detectors(void) {
     for (int k = 0; k < 420; k++) { /* 3.36 s of +400 DC bias + tiny +-40 ripple */
         int32_t ripple = (k & 1) ? 40 : -40;
         int32_t g[3] = { 400 + ripple, -200 + ripple, 100 };
-        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, g, zero3, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, g, zero3, 19200, 19200, fc);
     }
     assert(st.det_tripod == 1u && st.det_eff_mode == 2u); /* Auto -> Boost lock */
     assert(fc[0][0] == 19u && fc[2][0] == 95u);          /* Boost 50mm: 19 mHz XY, 95 mHz Roll */
@@ -486,8 +486,8 @@ static void test_cohesive_lumix_detectors(void) {
 
     /* 2 consecutive high-motion ticks immediately break tripod lock (16 ms pickup) */
     int32_t pickup[3] = { 3000, 0, 0 };
-    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, pickup, zero3, 19200, fc);
-    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, pickup, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, pickup, zero3, 19200, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, pickup, zero3, 19200, 19200, fc);
     assert(st.det_tripod == 0u && st.det_eff_mode == 0u); /* Back to Normal */
 
     /* 3. Secondary Walking Fast-Pan (68FA/C/E: 4988 / 200 ms -> telemetry byte3.bit0 ONLY;
@@ -497,7 +497,7 @@ static void test_cohesive_lumix_detectors(void) {
     st.walk_last_ev_ms = 0u;
     int32_t wpan[3] = { 5500, 0, 0 }; /* Between 4988 secondary and 6983 primary */
     for (int k = 0; k < 30; k++) { /* 240 ms */
-        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, wpan, zero3, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, wpan, zero3, 19200, 19200, fc);
     }
     assert(st.sup_fast_pan[0] == 1u && st.sup_pan_active[0] == 0u);
 
@@ -514,9 +514,9 @@ static void test_cohesive_lumix_detectors(void) {
     l3_reset_lumix_sup_ex(&st, L3_PROF_AUTO, 85u * 16u, 1000u, 1u);
     st.det_walk = 1u;
     st.walk_last_ev_ms = 0u;
-    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 85u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 85u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(st.det_eff_mode == 0u); /* >80 mm stays Normal */
-    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 80u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 80u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(st.det_eff_mode == 1u); /* <=80 mm engages Active */
 
     /* Whip pan rejection (>18k residual never latches walking) */
@@ -524,15 +524,15 @@ static void test_cohesive_lumix_detectors(void) {
     for (int k = 0; k < 300; k++) {
         int32_t v = ((k / 40) & 1) ? -38000 : 38000;
         int32_t whip[3] = { v, 0, 0 };
-        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, whip, zero3, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, whip, zero3, 19200, 19200, fc);
     }
     assert(st.det_walk == 0u);
 
     /* 3c. L3.1.1 Receiver coupled XY + zero-end-velocity guard (#4750 Boost cb 41 witness!) */
     int rx_cur[3]  = { -14644, 12480, 0 };
     int rx_goal[3] = { -15236, 11912, 0 };
-    l3_guard_rx_segment(rx_cur, rx_goal, 192, 19200, -2000, 37500u, 23437u);
-    assert(l3_rx_segment_ok(rx_cur, rx_goal, 192, 19200, -2000, 37500u, 23437u) == 1);
+    l3_guard_rx_segment(rx_cur, rx_goal, 192, 19200, 19200, -2000, 37500u, 23437u);
+    assert(l3_rx_segment_ok(rx_cur, rx_goal, 192, 19200, 19200, -2000, 37500u, 23437u) == 1);
     for (int a = 0; a < 3; a++) {
         int ad = abs(rx_goal[a] - rx_cur[a]);
         int sp = max2(1, min2(127, (ad + 191) / 192));
@@ -554,28 +554,28 @@ static void test_cohesive_lumix_detectors(void) {
     /* 4. PowOn startup ramp (770 -> 1000 at +2 / 16 ms = 1840 ms) */
     l3_reset_lumix_sup_ex(&st, L3_PROF_AUTO, 50u * 16u, 770u, 1u);
     assert(st.sup_pow == 770u);
-    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(st.sup_pow == 770u); /* +8 ms: odd half-step */
-    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(st.sup_pow == 772u); /* +16 ms: +2 */
     for (int k = 0; k < 228; k++) { /* total 230 * 8 ms = 1840 ms */
-        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, zero3, zero3, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, zero3, zero3, 19200, 19200, fc);
     }
     assert(st.sup_pow == 1000u);
 
     /* 5. Exact Boost+Walk (1,1) tier (Roll cap 991 -> 191 mHz, Cent target 940) */
     l3_reset_lumix_sup_ex(&st, L3_PROF_BOOST_WALK, 50u * 16u, 1000u, 1u);
-    l3_step_lumix_8ms(&st, L3_PROF_BOOST_WALK, 50u * 16u, zero3, zero3, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_BOOST_WALK, 50u * 16u, zero3, zero3, 19200, 19200, fc);
     assert(fc[0][0] == 19u && fc[2][0] == 191u && fc[2][1] == 381u);
     int32_t edge_x[3] = { 19200, 0, 0 };
-    l3_step_lumix_8ms(&st, L3_PROF_BOOST_WALK, 50u * 16u, zero3, edge_x, 19200, fc);
+    l3_step_lumix_8ms(&st, L3_PROF_BOOST_WALK, 50u * 16u, zero3, edge_x, 19200, 19200, fc);
     assert(st.sup_prev_i[0] == 940u);
 
     /* 6. Portrait orientation (ori=0) swaps vertical walking pan floor 960 from Y to X */
     l3_reset_lumix_sup_ex(&st, L3_PROF_ACTIVE, 50u * 16u, 1000u, 0u);
     int32_t pan_xy[3] = { 20000, 20000, 0 };
     for (int s = 0; s < 120; s++) {
-        l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 50u * 16u, pan_xy, zero3, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_ACTIVE, 50u * 16u, pan_xy, zero3, 19200, 19200, fc);
     }
     assert(st.sup_pan[0] == 960u && st.sup_pan[1] == 900u);
 
@@ -584,7 +584,7 @@ static void test_cohesive_lumix_detectors(void) {
     st.ref_off[0] = 800; st.ref_off[1] = -800; st.ref_off[2] = 800;
     int32_t ext[3] = { -2147483647 - 1, 2147483647, -2147483647 - 1 };
     for (int s = 0; s < 20; s++) {
-        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, ext, ext, 19200, fc);
+        l3_step_lumix_8ms(&st, L3_PROF_AUTO, 50u * 16u, ext, ext, 19200, 19200, fc);
     }
     assert(st.sup_pan_active[0] == 1u && st.sup_pan_active[1] == 1u);
 
@@ -626,6 +626,72 @@ static void test_epoch_mismatch_and_fuzz(void) {
            g_host_hdr.shadow_rx_max_gap, g_host_hdr.shadow_rx_max_dv);
 }
 
+
+static void test_v041_fixes(void) {
+    /* 1. Exact Panasonic S5M2X Boost 140..240 mm interpolation (144 mm -> 998, 170 -> 993, 240 -> 988) */
+    assert(l3_lumix_base_i(1, 0, 0, 140u) == 999u);
+    assert(l3_lumix_base_i(1, 0, 0, 144u) == 998u);
+    assert(l3_lumix_base_i(1, 0, 0, 170u) == 993u);
+    assert(l3_lumix_base_i(1, 0, 0, 200u) == 993u);
+    assert(l3_lumix_base_i(1, 0, 0, 240u) == 988u);
+
+    /* 2. Asymmetric live RXslot span clamping (1000 / 800) with configured 19200 span */
+    uint8_t rx[152];
+    memset(rx, 0, sizeof(rx));
+    reset_env(L3_MODE_SHADOW_R6, 19200u, 1);
+    g_host_hdr.profile = L3_PROF_NORMAL;
+    g_host_hdr.cadence_ms = 8u;
+    rx[0x12u] = (uint8_t)(1000 & 0xff); rx[0x13u] = (uint8_t)(1000 >> 8);
+    rx[0x2au] = (uint8_t)(800 & 0xff);  rx[0x2bu] = (uint8_t)(800 >> 8);
+    int16_t dg = 2000, dt = 600;
+    rx[0x22u] = (uint8_t)(dg & 0xff); rx[0x23u] = (uint8_t)((dg >> 8) & 0xff);
+    rx[0x24u] = (uint8_t)(dt & 0xff); rx[0x25u] = (uint8_t)((dt >> 8) & 0xff);
+    rx[0x3au] = (uint8_t)(dg & 0xff); rx[0x3bu] = (uint8_t)((dg >> 8) & 0xff);
+    rx[0x3cu] = (uint8_t)(dt & 0xff); rx[0x3du] = (uint8_t)((dt >> 8) & 0xff);
+    for (int k = 0; k < 40; k++) {
+        g_host_now_us += 8000ULL;
+        l3_c_on_d0_done(rx);
+        assert(g_host_hdr.live_span_x == 1000u && g_host_hdr.live_span_y == 800u);
+        assert(g_host_hdr.live_span_xy == 800u);
+        assert(abs(g_host_hdr.shadow_cmd[0]) <= 1000);
+        assert(abs(g_host_hdr.shadow_cmd[1]) <= 800);
+        assert(fits_xy_rx(g_host_hdr.shadow_cmd[0], g_host_hdr.shadow_cmd[1], 1000, 800));
+    }
+    assert(g_host_hdr.zero_delta_streak == 0u);
+
+    /* 3. Zero-delta streak counter diagnostic */
+    memset(rx + 0x22u, 0, 4);
+    memset(rx + 0x3au, 0, 4);
+    memset(rx + 0x52u, 0, 2);
+    for (int k = 0; k < 40; k++) {
+        g_host_now_us += 8000ULL;
+        l3_c_on_d0_done(rx);
+    }
+    assert(g_host_hdr.zero_delta_streak == 40u);
+
+    /* 4. P1-02 Exponential backoff on repeated F1/F2 rejections + non-zero fast-D0 recovery */
+    memset(rx, 0, sizeof(rx));
+    reset_env(L3_MODE_SHADOW_R6, 4000u, 1);
+    s_cb_err = 1; /* force res[0] == 0 */
+    for (int k = 0; k < 100; k++) {
+        step_tick(rx, 8000ULL);
+    }
+    /* With exponential backoff (1,2,4,8,16,32,64), 100 ticks must emit far fewer than 20 F1/F2 calls! */
+    assert(g_host_hdr.io_fail_count < 15u);
+    assert((g_host_hdr.fault_mask & L3_FLT_IO_REJECT) != 0u);
+    /* Non-zero fresh fast-D0 clears stale IO_REJECT */
+    rx[0x12u] = (uint8_t)(4000 & 0xff); rx[0x13u] = (uint8_t)(4000 >> 8);
+    rx[0x2au] = (uint8_t)(4000 & 0xff); rx[0x2bu] = (uint8_t)(4000 >> 8);
+    rx[0x22u] = 10; rx[0x24u] = 20;
+    g_host_now_us += 8000ULL;
+    l3_c_on_d0_done(rx);
+    assert((g_host_hdr.fault_mask & L3_FLT_IO_REJECT) == 0u);
+    assert(g_host_hdr.lifecycle == L3_LC_SHADOW_ACTIVE);
+
+    printf("PASS test_v041_fixes (Boost144=998, AsymSpan=1000/800, ZeroStreak=40, Backoff=%u<15+Recovery)\n",
+           g_host_hdr.io_fail_count);
+}
+
 int main(void) {
     test_passive_mode_zero_f1_zero_d7();
     test_p0_invalid_cal_blocks_shadow();
@@ -633,6 +699,7 @@ int main(void) {
     test_lumix_supervisor_focals_and_pan();
     test_cohesive_lumix_detectors();
     test_epoch_mismatch_and_fuzz();
+    test_v041_fixes();
     printf("ALL L3.1 HOST TESTS PASSED\n");
     return 0;
 }

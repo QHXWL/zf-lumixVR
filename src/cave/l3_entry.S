@@ -87,7 +87,8 @@ l3_v1_sleep_stub:
 
 /* ---- uITRON Cyclic Timer ISR: posts unused BVRSVC bit 1 (mask 0x02) ----
  * Zero locks, zero hardware access; calls ISR-safe 0x40C002A0 (iset_flg).
- * Keeps waking BVRSVC while cycid != 0 so stop_req/mode=0 cleanly tears down. */
+ * Fires ONLY while cycid > 0 AND cyc_state in {ACTIVE(1), RETIRING(2)} so
+ * retirement retries keep receiving wakeups while IDLE(0)/FAILED(3) stay silent. */
     .global l3_cyc_isr
     .type l3_cyc_isr, %function
 l3_cyc_isr:
@@ -96,7 +97,12 @@ l3_cyc_isr:
     ldr     x12, [x10, #0x10]   /* hdr->rw_pa (coherent RW alias) */
     cbz     x12, .Ll3_cyc_out
     ldr     w11, [x12, #0xdc]   /* hdr->cycid */
-    cbz     w11, .Ll3_cyc_out
+    cmp     w11, #0
+    b.le    .Ll3_cyc_out
+    ldr     w13, [x12, #0x100]  /* hdr->cyc_state: 1=ACTIVE, 2=RETIRING */
+    sub     w13, w13, #1
+    cmp     w13, #1
+    b.hi    .Ll3_cyc_out
     movz    x0, #0x03d8
     movk    x0, #0x03ca, lsl #16
     movk    x0, #0x000a, lsl #32

@@ -5,7 +5,7 @@ SECTIONS {
     . = 0x412D8000;
     .hdr : ALIGN(64) {
         KEEP(*(.hdr))
-        . = ALIGN(256);
+        . = ALIGN(64);
     }
     .state : ALIGN(64) {
         KEEP(*(.state))

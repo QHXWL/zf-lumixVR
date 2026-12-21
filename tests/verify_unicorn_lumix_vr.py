@@ -132,6 +132,10 @@ def main() -> None:
     cyc_log: list[tuple[str, int]] = []
     f1_target = [0]
     drop_io = [False]
+    sta_ret = [0]
+    del_ret = [0]
+    next_cycid = [7]
+    last_io_cb = [0]
     vr_lock_held = [False]
     pending_cb: list[tuple[int, int]] = []
 
@@ -148,6 +152,7 @@ def main() -> None:
             return
         assert plen == 0x30
         assert CAVE_VA <= cb_va < CAVE_VA + CAVE_BYTES, f"Bad cb_va {cb_va:#x}"
+        last_io_cb[0] = cb_va
         assert len(pending_cb) == 0, "Strictly <= 1 in-flight BVRSVC command!"
         enq_log.append(cmd)
         if drop_io[0]:
@@ -207,19 +212,22 @@ def main() -> None:
             cycatr, _, exinf, cychdr, cyctim, cycphs = struct.unpack("<IIQQII", pk)
             assert cycatr == 0 and CAVE_VA <= cychdr < CAVE_VA + CAVE_BYTES and cyctim == cycphs
             cyc_log.append(("acre", cyctim))
-            uc.reg_write(UC_ARM64_REG_X0, 7)
+            uc.reg_write(UC_ARM64_REG_X0, next_cycid[0])
             uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
         elif addr == STA_CYC_VA:
             cyc_log.append(("sta", uc.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF))
-            uc.reg_write(UC_ARM64_REG_X0, 0)
+            uc.reg_write(UC_ARM64_REG_X0, sta_ret[0] & 0xFFFFFFFF)
             uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
         elif addr == STP_CYC_VA:
             cyc_log.append(("stp", uc.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF))
             uc.reg_write(UC_ARM64_REG_X0, 0)
             uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
         elif addr == DEL_CYC_VA:
+            # Verify P0-01: hdr->cycid MUST STILL BE NONZERO when del_cyc is called!
+            cur_id = struct.unpack_from("<i", uc.mem_read(CAVE_RW_PA + 0xDC, 4))[0]
+            assert cur_id == (uc.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF), f"Premature cycid clear before del_cyc: {cur_id}"
             cyc_log.append(("del", uc.reg_read(UC_ARM64_REG_X0) & 0xFFFFFFFF))
-            uc.reg_write(UC_ARM64_REG_X0, 0)
+            uc.reg_write(UC_ARM64_REG_X0, del_ret[0] & 0xFFFFFFFF)
             uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
 
     for fn in (ENQ_FN_VA, PUSH_FN_VA, DLY_FN_VA, ACRE_CYC_VA, STA_CYC_VA, STP_CYC_VA, DEL_CYC_VA):
@@ -274,10 +282,11 @@ def main() -> None:
         assert mu.reg_read(UC_ARM64_REG_SP) == STACK_TOP
         return mu.reg_read(UC_ARM64_REG_PC)
 
-    def run_h3(f8_ms: int, cmd: int, cb_va: int) -> int:
+    def run_h3(f8_ms: int, cmd: int, cb_va: int, pkt_addr: int = 0x3000, pkt_len: int = 4) -> int:
         mu.mem_write(CAVE_VA, bytes(mu.mem_read(CAVE_RW_PA, CAVE_BYTES)))
         mu.mem_write(V1_CTX_VA + 0x140, struct.pack("<I", cmd))
         mu.mem_write(V1_CTX_VA + 0x150, struct.pack("<Q", RING_PKT_VA))
+        mu.mem_write(RING_PKT_VA + 0x04, struct.pack("<II", pkt_addr, pkt_len))
         mu.mem_write(RING_PKT_VA + 0x38, struct.pack("<Q", cb_va))
         mu.reg_write(UC_ARM64_REG_SP, STACK_TOP)
         mu.reg_write(UC_ARM64_REG_X0, f8_ms)
@@ -308,35 +317,84 @@ def main() -> None:
     hdr = bytes(mu.mem_read(CAVE_RW_PA, 256))
     flags, fault, lc, ticks, f1c, f2c, iof, seq = struct.unpack_from("<IIIIIIII", hdr, 0x18)
     assert lc == 4 and fault == 0 and seq >= 8 and (flags & 0x80) == 0
-    # H3: L3 cave cb -> 0 ms; stock EG cb -> 20 ms preserved!
-    assert run_h3(20, 5, CAVE_VA + 0x900) == 0
-    assert run_h3(5, 6, CAVE_VA + 0x900) == 0
-    assert run_h3(20, 5, 0x40E89900) == 20
-    assert run_h3(20, 17, CAVE_VA + 0x900) == 20
+    # H3 strict scope: ONLY exact &l3_c_on_io_done + RAM-window (0x3000/4 or 0x10F4/5) in SHADOW_R6!
+    io_cb = last_io_cb[0]
+    assert io_cb != 0
+    assert run_h3(20, 5, io_cb, 0x3000, 4) == 0
+    assert run_h3(5, 6, io_cb, 0x10F4, 5) == 0
+    assert run_h3(20, 5, io_cb, 0x0A2E, 26) == 20        # cal F2 must NOT be bypassed!
+    assert run_h3(20, 5, CAVE_VA + 0x900, 0x3000, 4) == 20  # decoy cave cb must NOT be bypassed!
+    assert run_h3(20, 5, 0x40E89900, 0x3000, 4) == 20
+    assert run_h3(20, 17, io_cb, 0x3000, 4) == 20
     f8_byp = struct.unpack_from("<I", mu.mem_read(CAVE_RW_PA + 0xE8, 4))[0]
     assert f8_byp == 2
-    print(f"PASS Unicorn H2-fallback + H3 f8 bypass: lc={lc} seq={seq} f8_bypass={f8_byp} (stock 20ms untouched)")
+    print(f"PASS Unicorn H2-fallback + strict H3 filter: lc={lc} seq={seq} f8_bypass={f8_byp} (cal 0x0A2E & decoy untouched)")
 
-    # 3. H1 cyclic timer create -> anti-double-fire suppression -> 10 ms tick -> cmd 17 push -> stop_req teardown
+    # 2b. CAL_PASSIVE (mode=1) must NEVER allocate cyclic timer or bypass H3!
+    mu.mem_write(CAVE_RW_PA + 0x04, struct.pack("<I", 1))
+    assert run_h1(4) == H1_BIT2_VA
+    assert len(cyc_log) == 0
+    assert run_h3(20, 5, io_cb, 0x3000, 4) == 20
+    mu.mem_write(CAVE_RW_PA + 0x04, struct.pack("<I", 2))
+
+    # 3. H1 cyclic timer create -> anti-double-fire -> 10 ms tick -> cmd 17 push -> direct del_cyc teardown
     assert run_h1(4) == H1_BIT2_VA  # creates & starts 8 ms cyclic timer (cycid=7)
     assert cyc_log == [("acre", 8), ("sta", 7)]
     assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 7
+    assert struct.unpack_from("<I", mu.mem_read(CAVE_RW_PA + 0x100, 4))[0] == 1  # ACTIVE
     push_before = len(push_log)
-    # Immediate bit-1 tick (< 6.5 ms after last D0) must suppress double-fire cleanly:
     assert run_h1(2) == H1_RET_VA
     assert push_log[push_before:] == []
-    # After >= 8 ms elapsed, bit-1 tick pushes cmd 17 (D0 00) when idle!
     time.sleep(0.012)
     assert run_h1(2) == H1_RET_VA
     assert push_log[push_before:] == [17]
     cyc_t, cyc_p = struct.unpack_from("<II", mu.mem_read(CAVE_RW_PA + 0xE0, 8))
     assert cyc_t == 2 and cyc_p == 1
-    # Request stop -> H1 tears down cyclic timer cleanly (stp + del, cycid == 0)
+    # Request stop -> direct del_cyc(7), cycid==0, cyc_state==IDLE(0)
     mu.mem_write(CAVE_RW_PA + 0xD8, struct.pack("<HBB", 0, 1, 0))
     assert run_h1(2) == H1_RET_VA
-    assert cyc_log[-2:] == [("stp", 7), ("del", 7)]
+    assert cyc_log[-1] == ("del", 7)
     assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 0
-    print(f"PASS Unicorn H1 cyclic scheduler: acre(8)->sta(7)->anti-dup->cmd17_push={cyc_p}->stop_req->stp/del(7)->cycid=0")
+    assert struct.unpack_from("<I", mu.mem_read(CAVE_RW_PA + 0x100, 4))[0] == 0  # IDLE
+    print(f"PASS Unicorn H1 cyclic scheduler: acre(8)->sta(7)->anti-dup->cmd17_push={cyc_p}->stop_req->del(7)->IDLE")
+
+    # 3b. P0-01 Failure Injection: del_cyc returns E_CTX(-25) on cadence switch & teardown!
+    mu.mem_write(CAVE_RW_PA + 0xD8, struct.pack("<HBB", 8, 0, 0))
+    next_cycid[0] = 9
+    assert run_h1(4) == H1_BIT2_VA
+    assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 9
+    # Switch cadence 8 -> 4 while del_cyc fails with -25: MUST NOT clear cycid or allocate replacement!
+    del_ret[0] = -25
+    cyc_before = len(cyc_log)
+    mu.mem_write(CAVE_RW_PA + 0xD8, struct.pack("<HBB", 4, 0, 0))
+    assert run_h1(2) == H1_RET_VA
+    assert cyc_log[cyc_before:] == [("del", 9)]  # NO acre(4)!
+    assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 9
+    assert struct.unpack_from("<I", mu.mem_read(CAVE_RW_PA + 0x100, 4))[0] == 2  # RETIRING
+    assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0x114, 4))[0] == -25
+    # Exhaust 8 retries -> latches FAILED(3) while STILL preserving cycid==9!
+    for _ in range(7):
+        assert run_h1(2) == H1_RET_VA
+    assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 9
+    assert struct.unpack_from("<I", mu.mem_read(CAVE_RW_PA + 0x100, 4))[0] == 3  # FAILED
+    # Now del_cyc returns E_NOEXS(-42) -> cleanly retires to cycid==0, IDLE(0)!
+    del_ret[0] = -42
+    assert run_h1(4) == H1_BIT2_VA
+    assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 0
+    assert struct.unpack_from("<I", mu.mem_read(CAVE_RW_PA + 0x100, 4))[0] == 0  # IDLE
+    # Test sta_cyc fail + del_cyc fail -> retains cycid in RETIRING (zero silent leak!)
+    sta_ret[0] = -25
+    del_ret[0] = -25
+    next_cycid[0] = 11
+    assert run_h1(4) == H1_BIT2_VA
+    assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 11
+    assert struct.unpack_from("<I", mu.mem_read(CAVE_RW_PA + 0x100, 4))[0] == 2  # RETIRING
+    del_ret[0] = 0
+    sta_ret[0] = 0
+    assert run_h1(2) == H1_RET_VA
+    assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 0
+    assert struct.unpack_from("<I", mu.mem_read(CAVE_RW_PA + 0x100, 4))[0] == 0
+    print("PASS Unicorn P0-01 fault injection: failed del_cyc keeps cycid+RETIRING->FAILED, blocks dup timer, E_NOEXS & sta_cyc-fail rollback clean")
 
     # 4. H2 Zero-F1/F2 Live RXslot 8 kHz Integrated Gyro + POSTSERV Accel/Orientation + Non-CPU Focal!
     mu.mem_write(CAVE_RW_PA + 0xD8, struct.pack("<HBB", 8, 0, 0))
