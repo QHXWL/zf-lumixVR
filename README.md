@@ -9,13 +9,13 @@ A standalone [Fenestra](https://github.com/WonderLantern/Fenestra) `.wlm` module
 | `Off (Stock Sport)` | Unpatches all four hooks, clears cave activation magic, resyncs stock `D2`, and leaves stock Movie Sport (`1.40 Hz` cutoff, `25%` knee) untouched |
 | `Video Normal (BIS Mov)` (default) | `480 ms` monotonic soft-entry (`85% -> 100%`, zero dip), `60%` proportional stroke-centering knee (`960`), `70%` / `48 ms` anti-snap end-stop cushion (`-2 / +1` slew to `940`), and bumpless `-1 / 8 ms` slewed pan follow (`900`) |
 | `Active I.S. (Walk)` | Stronger `60%` stroke-centering pull (`930` X/Y, `940` Roll), `2x` faster pan entry slew (`-2 / 8 ms`), and Schmitt-trigger walking-oscillation detection (`960 -> 900` across `50..70 mm`) |
-| `Boost I.S. (Hold Env)` | `0.214 Hz` stock-MCU resting pole floor (`m = 255`, `93.8%` knee, `140..240 mm` telephoto relaxation taper) with firmer `80 ms` sustained-velocity pan entry |
+| `Boost I.S. (Hold Env)` | `0.214 Hz` stock-MCU resting pole floor (`m = 255`, `93.8%` knee, `140..240 mm` telephoto relaxation taper) with unified `110`-count slow-pan recognition, `80 ms` confirmation dwell, and two-speed (`-1 / 16 ms` gentle, `-1 / 8 ms` strong) pan release |
 
 | Base Mode | Underlying `BVR9` resting pole & velocity-gain knee |
 |---|---|
 | `Normal 0.60Hz + 42Hz Env` | Mode `0x01` (`0.602 Hz` X/Y resting cutoff, `75.0%` velocity-gain knee) + independent per-axis `D2` weights & `42 Hz` `f_eff(t)` |
 | `Active 1.01Hz + 42Hz Env` | Mode `0x02` (`1.011 Hz` X/Y resting cutoff, `50.0%` velocity-gain knee) + independent per-axis `D2` weights & `42 Hz` `f_eff(t)` |
-| `Direct 0x0F + 42Hz Env` (default) | Focal-adaptive `0x0F` scalar `m = 192..245` (`0.602 -> 0.272 Hz` across `14..20+ mm`, `75.0..93.8%` knee) in Video Normal / Active I.S., or `m = 255..245` (`0.214 -> 0.272 Hz` across `14..240 mm`, `93.8%` knee) in Boost I.S., with dynamic pole pull & per-axis `D2` weights |
+| `Direct 0x0F + 42Hz Env` (default) | Focal-adaptive `0x0F` scalar `m = 192..245` (`0.602 -> 0.272 Hz` across `14..20+ mm`, `75.0..93.8%` knee) in Video Normal / Active I.S., or `m = 255..245` (`0.214 -> 0.272 Hz` across `14..240 mm`, `93.8%` knee) in Boost I.S., with staged anti-cliff `m` slewing & `C^0`-continuous `D0`/`D2` per-axis weights |
 
 > [!WARNING]
 > Firmware modules run with full privileges inside the camera firmware. A fault can freeze or
@@ -27,7 +27,7 @@ A standalone [Fenestra](https://github.com/WonderLantern/Fenestra) `.wlm` module
 - **Strictly Non-VR Lens Movie Sport Only**: Every hook enforces the same fail-closed predicate — active **only** when the camera is in **Movie mode**, resolved active VR is **Sport**, both optical-VR capability bits are zero, and a confirmed **Non-VR lens** (populated non-VR Z-mount or FTZ CPU lens, or explicit non-CPU manual/cinema lens) is attached. Photo Normal, Photo Sport, Video Normal, Video VR Off, and any optical-VR Z/FTZ lens remain **100% stock**.
 - **Focal-Adaptive Resting Pole + Independent Per-Axis `D2` Velocity Weights**: Inverts stock `BVR9`'s `0x0002A366` cutoff law (`0.602 -> 0.272 Hz` across `14..20+ mm`, `0.214 Hz` stock-MCU floor in Boost I.S., `93.8%` velocity-gain knee), drives independent 8-bit X/Y and 4-bit Roll velocity weights (`D2` `TXslot[6]=0x80`, `TXslot[8..12]`) via rate-limited bumpless `cmd 18` refreshes so a single-axis pan preserves `100%` orthogonal-axis stabilization, and fuses `BVR9`'s live `1 kHz` raw-gyro motion state (`RXslot+0x10/+0x28/+0x40 & 0x0F`) with deconvolved `125.0 Hz` (`8.000 ms`) Hall telemetry.
 - **Three Selectable Supervisory Envelopes**: Switch on-camera between `Video Normal (BIS Mov)`, `Active I.S. (Walk)`, `Boost I.S. (Hold Env)`, and `Off (Stock Sport)` without rebooting (zooming adjusts `Base` continuously without resetting controller state).
-- **Per-Axis Focus-Point VR Pan Taper**: Optional independent `(dx, dy)` tapering of off-center Focus-Point VR AF-box offsets during active video pans.
+- **Per-Axis Focus-Point VR Pan Taper & Continuous Recovery**: Optional independent `(dx, dy)` tapering of off-center Focus-Point VR AF-box offsets during video pans, with `PowOn`-independent continuous per-axis recovery (`< 2.5%` per-frame slew, zero pan-exit step) synchronized across both `D0` and `D2` frames.
 - **Readback-Verified Reversibility**: Selecting `Off (Stock Sport)` or stopping Fenestra clears and readback-verifies the cave activation magic first, restores and readback-verifies all four patched `.text` instructions before releasing ownership, invalidates `BVRSVC` command deduplication flags, and emits a stock `cmd 18` resync when cached.
 
 ## Lumix-Inspired Design (Not a 1:1 Port)
@@ -78,7 +78,7 @@ User selections persist across power cycles in `/FENESTRA/zlvr.sel` (`zf-lumix-v
 
 ## How it works
 
-At activation, the module preflight-checks four stock C 3.01 `BVRSVC` instruction words, uploads a freestanding `6,960 B` integer-only EL1 supervisory payload into unused DRAM-backed RX cave `0x412D0000..0x412D3FFF` (`16 KiB`), verifies two consecutive `BVRSVC` idle passes, and installs four single-instruction `B` trampolines (`0x40E81D40`, `0x40E8464C`, `0x40E85920`, `0x40E85220`) with readback verification prior to publishing the cave activation magic. All four hooks run synchronously on the single `BVRSVC` task and have zero address overlap with [zf-topscreen](https://github.com/QHXWL/zf-topscreen), [zf-burst-precapture](https://github.com/QHXWL/zf-burst-precapture), and [zf-crop](https://github.com/QHXWL/zf-crop). See [docs/lumix-video-vr.md](docs/lumix-video-vr.md) for architecture details and address tables.
+At activation, the module preflight-checks four stock C 3.01 `BVRSVC` instruction words, uploads a freestanding `8,120 B` integer-only EL1 supervisory payload into unused DRAM-backed RX cave `0x412D0000..0x412D3FFF` (`16 KiB`), verifies two consecutive `BVRSVC` idle passes, and installs four single-instruction `B` trampolines (`0x40E81D40`, `0x40E8464C`, `0x40E85920`, `0x40E85220`) with readback verification prior to publishing the cave activation magic. All four hooks run synchronously on the single `BVRSVC` task and have zero address overlap with [zf-topscreen](https://github.com/QHXWL/zf-topscreen), [zf-burst-precapture](https://github.com/QHXWL/zf-burst-precapture), and [zf-crop](https://github.com/QHXWL/zf-crop). See [docs/lumix-video-vr.md](docs/lumix-video-vr.md) for architecture details and address tables.
 
 ## Build & Host Tests
 
@@ -101,13 +101,18 @@ At activation, the module preflight-checks four stock C 3.01 `BVRSVC` instructio
      --id zf-lumix-vr --target zf-c301 --optimize s --output-dir build
    ```
 
-3. Run standalone host unit, `200,000`-iteration fuzz, and EL0 fault-injection lifecycle tests (no camera or emulator required):
+3. Run standalone host unit, `200,000`-iteration fuzz, closed-loop `8 kHz` / `1 kHz` mechanical plant, and EL0 fault-injection lifecycle tests (no camera or emulator required):
    ```sh
    mkdir -p build
    cc -std=c11 -Wall -Wextra -Werror -DZF_LVR_HOST \
       -fsanitize=address,undefined -fno-sanitize-recover=all \
       src/cave/lvr_cave.c tests/test_lumix_vr.c -o build/test_lumix_vr
    ./build/test_lumix_vr
+
+   cc -std=c11 -Wall -Wextra -Werror -DZF_LVR_HOST \
+      -fsanitize=address,undefined -fno-sanitize-recover=all \
+      src/cave/lvr_cave.c tests/test_closed_loop.c -lm -o build/test_closed_loop
+   ./build/test_closed_loop
 
    cc -std=c11 -Wall -Wextra -Werror -I/path/to/Fenestra/include -Isrc \
       -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -123,6 +128,7 @@ At activation, the module preflight-checks four stock C 3.01 `BVRSVC` instructio
 | Mandatory Capstone EL1 + EL0 `0` FP/SIMD/`x18` instruction audit | Passed |
 | `.wlm` package preflight (`relocations = 0`, `entry_abi = 1`, `simd = false`, CJK-safe UI) | Passed |
 | Host EL1 unit, edge-case & `200,000`-iteration fuzz tests (`tests/test_lumix_vr.c`, ASan + UBSan) | Passed |
+| Host closed-loop `8 kHz` / `1 kHz` mechanical IBIS plant & 10-scenario anti-jerk suite (`tests/test_closed_loop.c`, ASan + UBSan) | Passed |
 | Host EL0 fault-injection & readback-restoration lifecycle tests (`tests/test_lifecycle.c`, ASan + UBSan) | Passed |
 | `zf-qemu` boot, Fenestra menu UI, live arming, `.sel` persistence & verbatim `Off` restoration | Passed |
 | Real Nikon Zf C 3.01 camera hardware (Fenestra activation, cold-DRAM preflight, menu UI & `ZLVR.SEL` persistence) | Tested on real Nikon Zf C 3.01; multi-lens optical-VR exclusion & quantitative footage characterization not yet exhaustively tested |

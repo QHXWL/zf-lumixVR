@@ -94,7 +94,12 @@ typedef struct LvrState {
     uint8_t  d2_cooldown;        /* +0xD3: remaining D0 packets before next live cmd 18 resync */
     uint32_t last_d2_sig;        /* +0xD4: packed last-committed (mode, m, wx, wy, wroll) signature */
     uint32_t resync_count;       /* +0xD8: count of live cmd 18 D2 resync requests emitted */
-    uint32_t pad[9];             /* +0xDC..+0xFF: pad to exact 256 B */
+    uint32_t fp_gain_q16[2];     /* +0xDC: per-axis [X, Y] continuous Focus-Point VR multiplier (22938..65536) */
+    uint16_t m_slew_q4;          /* +0xE4: slewed 0x0F scalar in Q4 (1024..4080) */
+    uint8_t  boost_pan_div[3];   /* +0xE6: per-axis 1-bit divider for Boost gentle (-1/16ms) slow-pan slew */
+    uint8_t  motion_stage;       /* +0xE9: 0=hold, 1=early_prot, 2=pan_follow, 3=travel_prot, 4=recovery */
+    uint16_t reserved_u16;       /* +0xEA: alignment pad */
+    uint32_t pad[5];             /* +0xEC..+0xFF: pad to exact 256 B */
 } LvrState;
 
 _Static_assert(sizeof(LvrCaveHdr) == 64u, "LvrCaveHdr must be 64 B");
@@ -166,7 +171,9 @@ const LvrState lvr_cave_state_init = {
     .sent_wx = 256u,
     .sent_wy = 256u,
     .sent_m = 192u,
-    .sent_wroll_nib = 15u
+    .sent_wroll_nib = 15u,
+    .fp_gain_q16 = { 65536u, 65536u },
+    .m_slew_q4 = (uint16_t)(192u << 4)
 };
 
 static inline const volatile LvrCaveHdr *lvr_ro(void) {
@@ -428,6 +435,14 @@ static void lvr_clear_inactive(volatile LvrState *st, volatile LvrCaveHdr *hdr) 
     st->d2_synced = 0u;
     st->d2_cooldown = 0u;
     st->last_d2_sig = 0u;
+    st->fp_gain_q16[0] = 65536u;
+    st->fp_gain_q16[1] = 65536u;
+    st->m_slew_q4 = (uint16_t)(192u << 4);
+    st->boost_pan_div[0] = 0u;
+    st->boost_pan_div[1] = 0u;
+    st->boost_pan_div[2] = 0u;
+    st->motion_stage = 0u;
+    st->reserved_u16 = 0u;
     if (hdr) {
         hdr->diag_telemetry = 0u;
     }
@@ -478,6 +493,14 @@ static void lvr_reset_state(volatile LvrState *st, uint32_t profile, uint32_t ba
     st->d2_synced = 0u;
     st->d2_cooldown = 0u;
     st->last_d2_sig = 0u;
+    st->fp_gain_q16[0] = 65536u;
+    st->fp_gain_q16[1] = 65536u;
+    st->m_slew_q4 = (uint16_t)((uint32_t)m_rest << 4);
+    st->boost_pan_div[0] = 0u;
+    st->boost_pan_div[1] = 0u;
+    st->boost_pan_div[2] = 0u;
+    st->motion_stage = 0u;
+    st->reserved_u16 = 0u;
 }
 
 /* Count contiguous valid 8 ms Hall triples from newest (k = 0) toward oldest (k = 4).
@@ -660,13 +683,13 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
                 st->walk_sign[i] = -1;
             }
 
-            /* 2. Panning state detector (no stroke gate in Boost I.S.; 80 ms / 130 counts for Boost) */
+            /* 2. Panning state detector (unified 110-count threshold; outward-aware Still guard) */
             const int32_t abs_ema = abs_i32(ema);
             const int32_t abs_vel = abs_i32(vel);
             const int32_t same_dir = ((prev_ema == 0) || ((prev_ema ^ ema) >= 0)) && ((vel ^ ema) >= 0);
-            int32_t enter_th_q4 = (profile == LVR_PROF_BOOST_IS) ? 2080 : 1760;
-            if (bvr_st == 1u) {
-                /* Raw-gyro confirms Still: raise threshold +25% to reject passive recentering */
+            int32_t enter_th_q4 = 1760;
+            if (bvr_st == 1u && (((pos[i] ^ vel) < 0) || p_permil < 350u)) {
+                /* Raw-gyro confirms Still: raise threshold +25% only for inward recentering or <35% jitter */
                 enter_th_q4 = (enter_th_q4 * 5) / 4;
             }
             const int32_t  exit_th_q4      = 720; /* 45 * 16 */
@@ -699,7 +722,23 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
             }
 
             if (st->pan_active[i]) {
-                const uint32_t step_dn = (profile == LVR_PROF_ACTIVE_IS) ? 2u : 1u;
+                uint32_t step_dn;
+                if (profile == LVR_PROF_ACTIVE_IS) {
+                    step_dn = 2u;
+                    st->boost_pan_div[i] = 0u;
+                } else if (profile == LVR_PROF_BOOST_IS) {
+                    if (abs_ema < 2400) {
+                        /* Gentle slow pan (<150 counts/8ms): average -1 per 16 ms */
+                        st->boost_pan_div[i] ^= 1u;
+                        step_dn = (st->boost_pan_div[i] != 0u) ? 1u : 0u;
+                    } else {
+                        st->boost_pan_div[i] = 0u;
+                        step_dn = 1u;
+                    }
+                } else {
+                    step_dn = 1u;
+                    st->boost_pan_div[i] = 0u;
+                }
                 uint32_t pan_tgt = 900u;
                 if (profile == LVR_PROF_ACTIVE_IS && st->walk_detected && i < 2u) {
                     /* Focal lerp on Active I.S. walking target: 960 (<= 50 mm) -> 900 (>= 70 mm) */
@@ -713,8 +752,11 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
                 } else if (st->pan[i] < pan_tgt) {
                     st->pan[i] = clamp_u32(st->pan[i] + 2u, 770u, pan_tgt);
                 }
-            } else if (st->pan[i] < 1000u) {
-                st->pan[i] = clamp_u32(st->pan[i] + 2u, 770u, 1000u);
+            } else {
+                st->boost_pan_div[i] = 0u;
+                if (st->pan[i] < 1000u) {
+                    st->pan[i] = clamp_u32(st->pan[i] + 2u, 770u, 1000u);
+                }
             }
 
             /* 3. Proportional Stroke Centering Cent[i]: 60% knee (600 permille), suppressed during pan */
@@ -770,7 +812,7 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
     for (uint32_t i = 0u; i < 3u; ++i) {
         const uint32_t fc_now_i  = lvr_integ_to_fc_mhz(st->integ_steady[i]);
         const uint32_t fc_base_i = lvr_integ_to_fc_mhz(st->base[i]);
-        const uint32_t fc_mcu_i  = (i == 2u) ? 1399u : lvr_mcu_resting_fc_mhz(backend, st->sent_m);
+        const uint32_t fc_mcu_i  = (i == 2u) ? 1399u : lvr_mcu_resting_fc_mhz(backend, (backend == LVR_BACK_DIRECT_0F) ? m_rest_u8 : st->sent_m);
         const uint32_t fc_ref_i  = (fc_mcu_i > fc_base_i) ? fc_mcu_i : fc_base_i;
 
         uint32_t sg = 65536u;
@@ -796,32 +838,93 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
     st->gain_q16 = (st->gain_axis_q16[0] < st->gain_axis_q16[1])
                        ? st->gain_axis_q16[0] : st->gain_axis_q16[1];
 
-    /* Dynamic 0x0F hardware pole pull (m_dyn) during Cent/Clip/Pan:
-     * Because BVR9's scalar m is shared across X and Y (both resting pole and g_474 knee),
-     * drive full pole pull (down to 64 = 1.40 Hz) from min(fc_x, fc_y) when BOTH axes release,
-     * and cap single-axis pan pull at m >= 192 (0.602 Hz, 75.0% knee preserved on the stationary
-     * orthogonal axis!) while per-axis D2 weights (wx, wy) release the panning axis independently.
-     */
+    /* Continuous, per-axis, PowOn-independent Focus-Point VR taper & recovery */
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const uint32_t pan_only_integ = clamp_u32((st->pan[i] * st->base[i]) / 1000u, 770u, 1000u);
+        const uint32_t fc_pan_i = lvr_integ_to_fc_mhz(pan_only_integ);
+        const uint32_t fc_base_i = lvr_integ_to_fc_mhz(st->base[i]);
+        uint32_t fp_tgt = 65536u;
+        if ((st->pan_active[i] || st->pan[i] < 1000u) && fc_pan_i > fc_base_i) {
+            const uint32_t base_den = (fc_base_i < 267u) ? 267u : fc_base_i;
+            const uint32_t num = base_den * 65536u;
+            const uint32_t den = base_den + ((fc_pan_i - fc_base_i) * 5u) / 8u;
+            fp_tgt = clamp_u32(num / den, 22938u, 65536u);
+        }
+        if (fp_tgt >= st->fp_gain_q16[i]) {
+            uint32_t next_fp = (st->fp_gain_q16[i] * 3u + fp_tgt + 3u) >> 2;
+            const uint32_t max_up = st->fp_gain_q16[i] + 1500u; /* <= 2.29% per-frame upward AF slew */
+            if (next_fp > max_up) next_fp = max_up;
+            if (fp_tgt == 65536u && next_fp >= 65520u) next_fp = 65536u;
+            st->fp_gain_q16[i] = clamp_u32(next_fp, 22938u, 65536u);
+        } else {
+            uint32_t next_fp = (st->fp_gain_q16[i] * 3u + fp_tgt) >> 2;
+            st->fp_gain_q16[i] = clamp_u32(next_fp, 22938u, 65536u);
+        }
+    }
+
+    /* Staged 5-state anti-cliff 0x0F scalar controller with slewed m_slew_q4 & State 3 freeze */
     if (backend == LVR_BACK_DIRECT_0F) {
         const uint32_t fc_x = lvr_integ_to_fc_mhz(st->integ_steady[0]);
         const uint32_t fc_y = lvr_integ_to_fc_mhz(st->integ_steady[1]);
         const uint32_t fc_min_xy = (fc_x < fc_y) ? fc_x : fc_y;
-        const uint32_t fc_max_xy = (fc_x > fc_y) ? fc_x : fc_y;
         const uint32_t fc_bx = lvr_integ_to_fc_mhz(st->base[0]);
         const uint32_t fc_by = lvr_integ_to_fc_mhz(st->base[1]);
         const uint32_t fc_base_xy = (fc_bx > fc_by) ? fc_bx : fc_by;
-        uint32_t want_m = (uint32_t)m_rest_u8;
-        if (fc_min_xy > fc_base_xy + 15u) {
-            const uint32_t k_tgt = clamp_u32((fc_min_xy * 527u + 5120u) / 10240u, 11u, 72u);
+
+        const uint32_t both_pan = ((st->pan_active[0] && st->pan_active[1]) || (fc_min_xy > fc_base_xy + 15u)) ? 1u : 0u;
+        const uint32_t one_pan = (st->pan_active[0] || st->pan_active[1]) ? 1u : 0u;
+        const uint32_t high_risk = (one_pan && (peak_permil > 620u
+                                 || abs_i32(st->vel_ema_q4[0]) > 2880
+                                 || abs_i32(st->vel_ema_q4[1]) > 2880
+                                 || ((bvr_st_axis[0] >= 2u || bvr_st_axis[1] >= 2u) && peak_permil > 500u))) ? 1u : 0u;
+        const uint32_t early_prot = (bvr_st_axis[0] == 2u || bvr_st_axis[1] == 2u
+                                 || st->pan_hold[0] >= 2u || st->pan_hold[1] >= 2u
+                                 || peak_permil > 520u) ? 1u : 0u;
+        const uint32_t recovering = (st->pan[0] < 1000u || st->pan[1] < 1000u
+                                 || st->clip[0] < 1000u || st->clip[1] < 1000u
+                                 || ((uint32_t)st->m_slew_q4 + 8u) < ((uint32_t)m_rest_u8 << 4)) ? 1u : 0u;
+
+        uint32_t tgt_m = (uint32_t)m_rest_u8;
+        if (both_pan) {
+            st->motion_stage = 3u;
+            const uint32_t k_tgt = clamp_u32((fc_min_xy * 527u + 5120u) / 10240u, 11u, 60u);
             const uint32_t num_m = (23808u > 256u * k_tgt) ? (23808u - 256u * k_tgt) : 0u;
-            want_m = clamp_u32(num_m / 82u, 64u, (uint32_t)m_rest_u8);
-        } else if (fc_max_xy > fc_base_xy + 15u && want_m > 192u) {
-            const uint32_t k_tgt = clamp_u32((fc_max_xy * 527u + 5120u) / 10240u, 11u, 31u);
-            const uint32_t num_m = (23808u > 256u * k_tgt) ? (23808u - 256u * k_tgt) : 0u;
-            want_m = clamp_u32(num_m / 82u, 192u, (uint32_t)m_rest_u8);
+            tgt_m = clamp_u32(num_m / 82u, 96u, 152u);
+            if (tgt_m > (uint32_t)m_rest_u8) tgt_m = (uint32_t)m_rest_u8;
+        } else if (high_risk) {
+            st->motion_stage = 3u;
+            tgt_m = (m_rest_u8 < 152u) ? (uint32_t)m_rest_u8 : 152u;
+        } else if (one_pan) {
+            st->motion_stage = 2u;
+            tgt_m = (m_rest_u8 < 168u) ? (uint32_t)m_rest_u8 : 168u;
+        } else if (early_prot) {
+            st->motion_stage = 1u;
+            tgt_m = (m_rest_u8 < 180u) ? (uint32_t)m_rest_u8 : 180u;
+        } else {
+            st->motion_stage = recovering ? 4u : 0u;
+            tgt_m = (uint32_t)m_rest_u8;
         }
-        st->mode_byte_u8 = (uint8_t)want_m;
+
+        const uint32_t tgt_q4 = tgt_m << 4;
+        uint32_t cur_q4 = (uint32_t)st->m_slew_q4;
+        if (tgt_q4 < cur_q4) {
+            if (bvr_st_axis[0] == 3u || bvr_st_axis[1] == 3u) {
+                const uint32_t step = 4u * n_steps;
+                const uint32_t floor_q4 = (st->sent_m > 8u) ? ((uint32_t)(st->sent_m - 8u) << 4) : 1024u;
+                cur_q4 = (cur_q4 - tgt_q4 > step) ? (cur_q4 - step) : tgt_q4;
+                if (cur_q4 < floor_q4) cur_q4 = floor_q4;
+            } else {
+                const uint32_t step = 64u * n_steps;
+                cur_q4 = (cur_q4 - tgt_q4 > step) ? (cur_q4 - step) : tgt_q4;
+            }
+        } else if (tgt_q4 > cur_q4) {
+            const uint32_t step = 24u * n_steps;
+            cur_q4 = (tgt_q4 - cur_q4 > step) ? (cur_q4 + step) : tgt_q4;
+        }
+        st->m_slew_q4 = (uint16_t)clamp_u32(cur_q4, 1024u, 4080u);
+        st->mode_byte_u8 = (uint8_t)clamp_u32(((uint32_t)st->m_slew_q4 + 8u) >> 4, 64u, 255u);
     } else {
+        st->motion_stage = 0u;
         st->mode_byte_u8 = (backend == LVR_BACK_ACTIVE_ENV) ? 0x02u : 0x01u;
     }
 
@@ -836,6 +939,45 @@ void lvr_c_on_rx_scatter(const uint8_t *rx_slot, uint32_t dt_byte) {
                         | (st->max_stroke_pct & 0xffu);
 }
 
+/* Atomic C^0-continuous focal-length (TXslot+0x42..0x43) and Focus-Point VR (TXslot+0x62..0x65) modulator */
+static void lvr_modulate_tx_focal_and_fp(
+    uint8_t *tx_slot,
+    const volatile LvrCaveHdr *ro,
+    const volatile LvrState *st,
+    uint32_t eff_wx,
+    uint32_t eff_wy)
+{
+    const uint32_t wx = (eff_wx >= 64u && eff_wx <= 256u) ? eff_wx : 256u;
+    const uint32_t wy = (eff_wy >= 64u && eff_wy <= 256u) ? eff_wy : 256u;
+    const uint32_t rem_gx = clamp_u32((st->gain_axis_q16[0] * 256u + (wx >> 1)) / wx, 22938u, 65536u);
+    const uint32_t rem_gy = clamp_u32((st->gain_axis_q16[1] * 256u + (wy >> 1)) / wy, 22938u, 65536u);
+    const uint32_t feff_q16 = (rem_gx < rem_gy) ? rem_gx : rem_gy;
+
+    if (feff_q16 < 65200u) {
+        const uint16_t f_raw = rd_u16le(tx_slot + 0x42u);
+        if (f_raw > 0x0080u) { /* Only modulate above 8.0 mm (0x0080 Q12.4 floor) */
+            uint32_t f_mod = ((uint32_t)f_raw * feff_q16 + 32768u) >> 16;
+            if (f_mod < 0x0080u) f_mod = 0x0080u;
+            if (f_mod > 0xffffu) f_mod = 0xffffu;
+            wr_u16le(tx_slot + 0x42u, (uint16_t)f_mod);
+        }
+    }
+
+    /* Continuous, per-axis, PowOn-independent Focus-Point VR AF-box taper */
+    if ((ro->flags & 1u) != 0u && (tx_slot[0x60u] & 0x06u) != 0u) {
+        const uint32_t fpx = clamp_u32(st->fp_gain_q16[0], 22938u, 65536u);
+        const uint32_t fpy = clamp_u32(st->fp_gain_q16[1], 22938u, 65536u);
+        if (fpx < 65536u) {
+            const int32_t dx = (int32_t)(((int64_t)rd_s16le(tx_slot + 0x62u) * (int64_t)fpx) / 65536);
+            wr_u16le(tx_slot + 0x62u, (uint16_t)(int16_t)dx);
+        }
+        if (fpy < 65536u) {
+            const int32_t dy = (int32_t)(((int64_t)rd_s16le(tx_slot + 0x64u) * (int64_t)fpy) / 65536);
+            wr_u16le(tx_slot + 0x64u, (uint16_t)(int16_t)dy);
+        }
+    }
+}
+
 /* Hook 2 C handler: Builder resp=3 (D0 00, ~42 Hz) TXslot modulator + live cmd 18 D2 resync */
 void lvr_c_on_tx_resp3(uint8_t *tx_slot) {
     const volatile LvrCaveHdr *ro = lvr_ro();
@@ -847,31 +989,9 @@ void lvr_c_on_tx_resp3(uint8_t *tx_slot) {
 
     const uint32_t swx = (st->sent_wx >= 64u && st->sent_wx <= 256u) ? (uint32_t)st->sent_wx : 256u;
     const uint32_t swy = (st->sent_wy >= 64u && st->sent_wy <= 256u) ? (uint32_t)st->sent_wy : 256u;
-    const uint32_t rem_gx = clamp_u32((st->gain_axis_q16[0] * 256u) / swx, 22938u, 65536u);
-    const uint32_t rem_gy = clamp_u32((st->gain_axis_q16[1] * 256u) / swy, 22938u, 65536u);
-    const uint32_t feff_q16 = (rem_gx < rem_gy) ? rem_gx : rem_gy;
+    lvr_modulate_tx_focal_and_fp(tx_slot, ro, st, swx, swy);
 
-    if (feff_q16 < 65200u) {
-        const uint16_t f_raw = rd_u16le(tx_slot + 0x42u);
-        if (f_raw > 0x0080u) { /* Only modulate above 8.0 mm (0x0080 Q12.4 floor) */
-            uint32_t f_mod = ((uint32_t)f_raw * feff_q16) >> 16;
-            if (f_mod < 0x0080u) f_mod = 0x0080u;
-            if (f_mod > 0xffffu) f_mod = 0xffffu;
-            wr_u16le(tx_slot + 0x42u, (uint16_t)f_mod);
-        }
-    }
-
-    /* Optional independent per-axis Focus-Point VR AF-box pan taper */
-    if ((ro->flags & 1u) != 0u && (st->pan_active[0] || st->pan_active[1]) && (tx_slot[0x60u] & 0x06u) != 0u) {
-        const int64_t gx = (int64_t)clamp_u32(st->gain_axis_q16[0], 22938u, 65536u);
-        const int64_t gy = (int64_t)clamp_u32(st->gain_axis_q16[1], 22938u, 65536u);
-        const int32_t dx = (int32_t)(((int64_t)rd_s16le(tx_slot + 0x62u) * gx) / 65536);
-        const int32_t dy = (int32_t)(((int64_t)rd_s16le(tx_slot + 0x64u) * gy) / 65536);
-        wr_u16le(tx_slot + 0x62u, (uint16_t)(int16_t)dx);
-        wr_u16le(tx_slot + 0x64u, (uint16_t)(int16_t)dy);
-    }
-
-    /* Rate-limited live cmd 18 D2 resync (cooldown = 3 D0 packets) */
+    /* Adaptive rate-limited live cmd 18 D2 resync (cooldown = 1 urgent / 2 normal) */
     if (st->d2_cooldown > 0u) {
         st->d2_cooldown = (uint8_t)(st->d2_cooldown - 1u);
         return;
@@ -900,7 +1020,7 @@ void lvr_c_on_tx_resp3(uint8_t *tx_slot) {
     if (need_sync) {
         uint8_t pkt[12];
         if (lvr_read_cached_sport_d2(pkt) && lvr_emit_cmd18(pkt)) {
-            st->d2_cooldown = 3u;
+            st->d2_cooldown = (((int32_t)st->sent_m - (int32_t)want_m) >= 12) ? 1u : 2u;
             st->resync_count += 1u;
         }
     }
@@ -937,6 +1057,7 @@ static void lvr_rewrite_mode_bytes(uint8_t *tx_slot, const volatile LvrCaveHdr *
         uint8_t  want_wroll_nib = 15u;
         if (st_ok && st->valid_rx_seen) {
             lvr_compute_want_d2_weights(st, &want_wx, &want_wy, &want_wroll_nib);
+            lvr_modulate_tx_focal_and_fp(tx_slot, ro, st, want_wx, want_wy);
         }
         tx_slot[6]  = 0x80u;
         tx_slot[7]  = 0x00u;

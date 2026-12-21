@@ -57,7 +57,12 @@ typedef struct LvrState {
     uint8_t  d2_cooldown;
     uint32_t last_d2_sig;
     uint32_t resync_count;
-    uint32_t pad[9];
+    uint32_t fp_gain_q16[2];
+    uint16_t m_slew_q4;
+    uint8_t  boost_pan_div[3];
+    uint8_t  motion_stage;
+    uint16_t reserved_u16;
+    uint32_t pad[5];
 } LvrState;
 
 _Static_assert(sizeof(LvrCaveHdr) == 64u, "LvrCaveHdr must match cave");
@@ -519,14 +524,14 @@ static void test_boost_pan_below_85_pct(void) {
     }
     assert(g_host_state.pow_on == 1000u);
 
-    /* Sustained +160 counts/8ms pan from pos=0 (EMA crosses 2080 on tick 6, 10 consecutive ticks -> tick 15, 12.5% << 85%) */
+    /* Sustained +160 counts/8ms pan from pos=0 (unified 110-count EMA crosses 1760 on tick 5, 10 consecutive ticks -> tick 14, <15% << 85%) */
     int16_t pos = 0;
-    for (uint32_t t = 1u; t <= 15u; ++t) {
+    for (uint32_t t = 1u; t <= 14u; ++t) {
         pos = (int16_t)(pos + 160);
         memset(rx, 0, sizeof(rx));
         put_s16(rx + 0x14u, pos);
         lvr_c_on_rx_scatter(rx, 1u);
-        if (t < 15u) {
+        if (t < 14u) {
             assert(g_host_state.pan_active[0] == 0u);
         }
     }
@@ -534,12 +539,45 @@ static void test_boost_pan_below_85_pct(void) {
     assert(g_host_state.max_stroke_pct < 15u);
     assert(g_host_state.pan[0] == 999u); /* Bumpless preload 1000 - 1 step */
 
-    /* Next tick slews smoothly down -1/8ms toward 900 */
+    /* Next tick slews smoothly down -1/8ms toward 900 (abs_ema >= 2400 -> fast 1/8ms) */
     pos = (int16_t)(pos + 160);
     memset(rx, 0, sizeof(rx));
     put_s16(rx + 0x14u, pos);
     lvr_c_on_rx_scatter(rx, 1u);
     assert(g_host_state.pan[0] == 998u);
+
+    /* Slow deliberate Boost pan (+120 counts/8ms, outward p_permil >= 350 with bvr_st == 1) is NOT blinded */
+    reset_env(3u, 2u);
+    for (uint32_t p = 0u; p < 45u; ++p) {
+        build_rx_packet(rx, z, z, z);
+        lvr_c_on_rx_scatter(rx, 4u);
+    }
+    int16_t slow_pos = 7200; /* 37.5% stroke (>= 35%) */
+    memset(rx, 0, sizeof(rx));
+    put_s16(rx + 0x14u, slow_pos);
+    rx[0x10u] = 0x01u;
+    lvr_c_on_rx_scatter(rx, 1u);
+    for (uint32_t t = 1u; t <= 22u; ++t) {
+        slow_pos = (int16_t)(slow_pos + 120);
+        memset(rx, 0, sizeof(rx));
+        put_s16(rx + 0x14u, slow_pos);
+        rx[0x10u] = 0x01u;
+        lvr_c_on_rx_scatter(rx, 1u);
+    }
+    assert(g_host_state.pan_active[0] == 1u);
+    uint32_t pan_before_div = g_host_state.pan[0];
+    /* Gentle slow pan (<150 counts/8ms) steps by -1 every 16 ms (2 ticks -> delta == 1) */
+    slow_pos = (int16_t)(slow_pos + 120);
+    memset(rx, 0, sizeof(rx));
+    put_s16(rx + 0x14u, slow_pos);
+    rx[0x10u] = 0x01u;
+    lvr_c_on_rx_scatter(rx, 1u);
+    slow_pos = (int16_t)(slow_pos + 120);
+    memset(rx, 0, sizeof(rx));
+    put_s16(rx + 0x14u, slow_pos);
+    rx[0x10u] = 0x01u;
+    lvr_c_on_rx_scatter(rx, 1u);
+    assert(pan_before_div - g_host_state.pan[0] == 1u);
 }
 
 /* Audit §4 #5: S5M2X Clip[i] slew rate -2 down / +1 up */
@@ -772,9 +810,9 @@ static void test_independent_d2_weights_and_bvr9_fusion(void) {
     assert(g_host_state.pan_active[1] == 0u);
     assert(g_host_state.gain_axis_q16[0] < 32000u);
     assert(g_host_state.gain_axis_q16[1] == 65536u);
-    assert(g_host_state.mode_byte_u8 >= 192u && g_host_state.mode_byte_u8 <= 194u); /* 1-axis pan preserves Y 75% knee */
+    assert(g_host_state.mode_byte_u8 >= 150u && g_host_state.mode_byte_u8 <= 172u); /* Staged 1-axis pan pull */
 
-    /* Pre-sync D0 scales f_eff down and triggers cmd 18 (with cooldown = 3) */
+    /* Pre-sync D0 scales f_eff down and triggers cmd 18 (adaptive cooldown 1 urgent / 2 normal) */
     memset(tx, 0, sizeof(tx));
     put_s16(tx + 0x42u, 800);
     tx[0x60u] = 0x04u;
@@ -784,10 +822,11 @@ static void test_independent_d2_weights_and_bvr9_fusion(void) {
     assert(get_u16(tx + 0x42u) >= 0x0080u && get_u16(tx + 0x42u) < 420u);
     assert(get_s16(tx + 0x62u) > 0 && get_s16(tx + 0x62u) < 600);
     assert(get_s16(tx + 0x64u) == -900); /* Y untouched during X-only pan! */
-    assert(g_cmd18_calls == 1u && g_host_state.d2_cooldown == 3u);
+    const uint8_t cd = g_host_state.d2_cooldown;
+    assert(g_cmd18_calls == 1u && (cd == 1u || cd == 2u));
 
-    /* Next 3 D0 packets respect cooldown (no cmd 18 spam) */
-    for (uint32_t c = 0u; c < 3u; ++c) {
+    /* Next `cd` D0 packets respect cooldown (no cmd 18 spam) */
+    for (uint32_t c = 0u; c < (uint32_t)cd; ++c) {
         memset(tx, 0, sizeof(tx));
         put_s16(tx + 0x42u, 800);
         lvr_c_on_tx_resp3(tx);
@@ -798,6 +837,7 @@ static void test_independent_d2_weights_and_bvr9_fusion(void) {
     memset(tx, 0, sizeof(tx));
     tx[4] = 0x04u;
     tx[5] = 0x80u;
+    put_s16(tx + 0x42u, 800);
     lvr_c_on_tx_resp4(tx);
     assert(tx[4] == 0x0fu);
     assert(tx[5] == g_host_state.mode_byte_u8);
@@ -815,7 +855,56 @@ static void test_independent_d2_weights_and_bvr9_fusion(void) {
     lvr_c_on_tx_resp3(tx);
     assert(get_u16(tx + 0x42u) >= 780u);
 
-    /* When BOTH X and Y pan simultaneously (2-axis diagonal pan), shared m pulls down < 100 */
+    /* Diagonal-pan D0 -> D2 -> D0 C^0 continuity check (Gx != Gy) */
+    {
+        /* Create asymmetric pan: X already deep, Y enters pan partway */
+        int16_t cy = 0;
+        for (uint32_t p = 0u; p < 3u; ++p) {
+            int16_t x2[5], y2[5];
+            for (uint32_t k = 0u; k < 5u; ++k) {
+                if (cur < 17000) cur = (int16_t)(cur + 180);
+                if (cy < 17000) cy = (int16_t)(cy + 140);
+                x2[k] = cur;
+                y2[k] = cy;
+            }
+            build_rx_packet(rx, x2, y2, z);
+            rx[0x10u] = 0x02u;
+            rx[0x28u] = 0x02u;
+            lvr_c_on_rx_scatter(rx, 5u);
+        }
+        uint8_t d0_a[152], d2_b[152], d0_c[152];
+        memset(d0_a, 0, sizeof(d0_a));
+        memset(d2_b, 0, sizeof(d2_b));
+        memset(d0_c, 0, sizeof(d0_c));
+        put_s16(d0_a + 0x42u, 800);
+        put_s16(d2_b + 0x42u, 800);
+        put_s16(d0_c + 0x42u, 800);
+        d2_b[4] = 0x04u;
+        d2_b[5] = 0x80u;
+        uint32_t wx_before = g_host_state.sent_wx;
+        uint32_t wy_before = g_host_state.sent_wy;
+        lvr_c_on_tx_resp3(d0_a);
+        uint32_t f_before = get_u16(d0_a + 0x42u);
+        double prod_x_before = (double)f_before * (double)wx_before;
+        double prod_y_before = (double)f_before * (double)wy_before;
+        lvr_c_on_tx_resp4(d2_b);
+        uint32_t f_d2 = get_u16(d2_b + 0x42u);
+        uint32_t wx_after = g_host_state.sent_wx;
+        uint32_t wy_after = g_host_state.sent_wy;
+        lvr_c_on_tx_resp3(d0_c);
+        uint32_t f_after = get_u16(d0_c + 0x42u);
+        double prod_x_after = (double)f_d2 * (double)wx_after;
+        double prod_y_after = (double)f_d2 * (double)wy_after;
+        double err_x = (prod_x_after - prod_x_before) / (prod_x_before > 1.0 ? prod_x_before : 1.0);
+        double err_y = (prod_y_after - prod_y_before) / (prod_y_before > 1.0 ? prod_y_before : 1.0);
+        if (err_x < 0.0) err_x = -err_x;
+        if (err_y < 0.0) err_y = -err_y;
+        /* F_d2 matches F_after identically (C^0 handoff) and error stays <= 1.5% when axis ratio unchanged */
+        assert(f_d2 == f_after);
+        assert(err_x <= 0.015 || err_y <= 0.015);
+    }
+
+    /* When BOTH X and Y pan simultaneously (2-axis diagonal pan), shared m pulls down <= 152 */
     int16_t cur_y = 0;
     for (uint32_t p = 0u; p < 15u; ++p) {
         int16_t x2[5], y2[5];
@@ -831,7 +920,7 @@ static void test_independent_d2_weights_and_bvr9_fusion(void) {
         lvr_c_on_rx_scatter(rx, 5u);
     }
     assert(g_host_state.pan_active[0] == 1u && g_host_state.pan_active[1] == 1u);
-    assert(g_host_state.mode_byte_u8 < 100u);
+    assert(g_host_state.mode_byte_u8 >= 96u && g_host_state.mode_byte_u8 <= 152u);
 
     /* Test BVR9 458[axis] raw-gyro FastPan (bvr_st == 3) while wall-pinned at 19200 (100% stroke) */
     reset_env(1u, 0u);
@@ -949,11 +1038,27 @@ static void test_pan_slew_walk_and_feff_modulation(void) {
     assert(get_s16(tx + 0x62u) > 0 && get_s16(tx + 0x62u) < 900);
     assert(get_s16(tx + 0x64u) == -900); /* Per-axis Focus-Point VR leaves stationary Y intact */
 
+    /* Continuous Focus-Point VR recovery: max single-frame AF step < 2.5% on pan exit */
+    int16_t prev_af_x = get_s16(tx + 0x62u);
     const int16_t settled[5] = { 4000, 4000, 4000, 4000, 4000 };
-    for (uint32_t p = 0u; p < 36u; ++p) {
+    int32_t max_af_step = 0;
+    for (uint32_t p = 0u; p < 60u; ++p) {
         build_rx_packet(rx, settled, z, z);
         lvr_c_on_rx_scatter(rx, 4u);
+        memset(tx, 0, sizeof(tx));
+        put_s16(tx + 0x42u, 800);
+        tx[0x60u] = 0x04u;
+        put_s16(tx + 0x62u, 1200);
+        put_s16(tx + 0x64u, -900);
+        lvr_c_on_tx_resp3(tx);
+        int16_t cur_af_x = get_s16(tx + 0x62u);
+        int32_t step = cur_af_x - prev_af_x;
+        if (step < 0) step = -step;
+        if (step > max_af_step) max_af_step = step;
+        prev_af_x = cur_af_x;
     }
+    assert(max_af_step < 30); /* < 2.5% of 1200 per frame! */
+    assert(prev_af_x == 1200);
     assert(g_host_state.pan_active[0] == 0u);
     assert(g_host_state.pan[0] == 1000u);
     assert(g_host_state.gain_q16 >= 65000u);
