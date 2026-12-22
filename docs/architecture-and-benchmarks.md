@@ -2,11 +2,11 @@
 
 # Architecture & Benchmark Verification
 
-Technical overview and verified simulation/emulation data for **`zf-lumix-vr` v0.4.3 (L3.2 Multi-Hook)** on **Nikon Zf C 3.01** (`zf-c301`).
+Technical overview and verified simulation/emulation data for **`zf-lumix-vr` v0.4.4 (L3.2 Multi-Hook)** on **Nikon Zf C 3.01** (`zf-c301`).
 
 ## 1. Hook Sites & Memory Map
 
-`zf-lumix-vr` (`v0.4.3`) occupies the 32 KiB stock-zeroed DRAM RX cave **`0x412D8000–0x412DFFFF`** (`8` pages; `24,120 B` payload, `5,486` EL1 + `3,513` EL0 AArch64 instructions, `0` FP/SIMD/`x18` instructions, `320 B` header) and installs three single-instruction branch hooks in `BVRSVC`:
+`zf-lumix-vr` (`v0.4.4`) occupies the 32 KiB stock-zeroed DRAM RX cave **`0x412D8000–0x412DFFFF`** (`8` pages; `24,648 B` payload, `5,618` EL1 + `4,048` EL0 AArch64 instructions, `0` FP/SIMD/`x18` instructions, `320 B` header) and installs three single-instruction branch hooks in `BVRSVC`:
 
 | Hook | VA | Stock Preimage | Role | Lock State |
 |---|---:|---:|---|---|
@@ -14,7 +14,7 @@ Technical overview and verified simulation/emulation data for **`zf-lumix-vr` v0
 | **H2** | `0x40E86144` | `0x97FFEB07` (`bl 0x40E80D60`) | `D0 00` RX completion hook consuming 8 kHz integrated gyro deltas (`RXslot+0x22/+0x24/+0x3A/+0x3C/+0x52`), asymmetric dynamic span (`+0x12/+0x2A`), Hall (`+0x14/+0x2C/+0x44`), `POSTSERV` accelerometer/orientation, recording state, and CPU + Non-CPU focal length. | Unlocked (SIO7 completion task) |
 | **H3** | `0x40E86A84` | `0x97FFFD8B` (`bl 0x40E860B0`) | `V1` `f8` sleep filter (`5/20 ms -> 0 ms`) restricted strictly to `Full L3.2 Shadow R6`, exact `l3_c_on_io_done` callback, and L3's fallback RAM windows (`0x3000` 4 B / `0x10F4` 5 B); stock sleeps and calibration `F2` (`0x0A2E`) pass through untouched. | Unlocked |
 
-Before arming, EL0 verifies all **12** stock preimage words — the 3 hook VAs plus 9 RTOS/`BVRSVC` helper & displaced targets (`0x40E82F4C`, `0x40E82D64`, `0x40177EEC`, `0x401782F8`, `0x40178618`, `0x40178150`, `0x40C002A0`, `0x40E80D60`, `0x40E860B0`) — and checks cave word 0 (`0x412D8000`) against live/peer magic words (`0x5A4C5233`, `0x5A4C434C`, `0x5A465648`) before uploading the full `24,120 B` payload (`.hdr` + zeroed `PROGBITS` `.state` + `.text` + `.rodata`). Stock Window-3 boot DMA copies through `0x412667A4` without zeroing DRAM past `0x412667A4`, so real cold-boot LPDDR4X bytes in `0x412D8000–0x412DFFFF` are safely overwritten by upload (the offline 32 KiB zero-cave assertion remains in `tools/generate_payload.py`).
+Before arming, EL0 verifies all **12** stock preimage words — the 3 hook VAs plus 9 RTOS/`BVRSVC` helper & displaced targets (`0x40E82F4C`, `0x40E82D64`, `0x40177EEC`, `0x401782F8`, `0x40178618`, `0x40178150`, `0x40C002A0`, `0x40E80D60`, `0x40E860B0`) — and checks cave word 0 (`0x412D8000`) against foreign module magic words (`0x5A4C434C`, `0x5A465648`), safely reclaiming stale own magic (`0x5A4C5233`) on warm reboot only when fresh preflight proved all 3 hooks verbatim stock, before uploading the full `24,648 B` payload (`.hdr` + zeroed `PROGBITS` `.state` + `.text` + `.rodata`). Stock Window-3 boot DMA copies through `0x412667A4` without zeroing DRAM past `0x412667A4`, so real cold-boot LPDDR4X bytes in `0x412D8000–0x412DFFFF` are safely overwritten by upload (the offline 32 KiB zero-cave assertion remains in `tools/generate_payload.py`).
 
 ### Lock-Free Context Inputs (`H2`)
 
@@ -70,7 +70,8 @@ Steady-state `F1`/`F2` RAM reads = `0`, live `D7` actuation attempts = `0` acros
 - **60-run 6.0-second dynamic scenarios** (legacy acquisition fixture, 12 multi-phase scenarios × 5 focals `14–135 mm` straddling the `80 mm` walking gate): `Auto` policy tracking error `1.109%` vs. Stock Sport `11.917%` (`14–50 mm` fixed `0.531%` vs. `8.583%`), `0%` false walking on high-frequency vibration (`5.5–7.2 Hz`) and multi-whip stops, thermal bias tracking `+444` vs. `+450` DC.
 - **3-axis Roll & short-interval receiver guard**: `98,000 / 98,000` randomized 3-axis segments across `1 ms–25 ms` durations passed with `0` coupled envelope violations and `0` nonzero terminal velocities.
 - **Fractional callback clock**: Sub-millisecond remainder accumulator (`cb_us_rem`) achieved `0 ms` cumulative drift across 1,000 callbacks each of `23/25 ms`, `24.4 ms`, and `23.5/24.5 ms` jittered cadences.
-- **Unicorn ARM64 & `zf-qemu` full-system lifecycle**: All 5 Unicorn binary suites (including direct `del_cyc` fault injection `E_CTX`/`E_NOEXS`/`sta_cyc` rollback and strict `H3` calibration isolation) and `zf-qemu` full-system testing passed (`Stock 24 ms` default `cycid = 0`, `io_fail = 7`; live `8 ms` switch `cycid = 32`, `cyc_state = 1`, `cyc_ticks = 693`, `cyc_d0 = 610`, non-truncated UI status `L5 F06 - D:- T289 N0 K0 G0 C1`; clean `Off` teardown to `cycid = 0`, `cyc_state = 0`, `magic = 0`, verbatim 3-hook restore). Because the BVR9 MCU peer is absent in `zf-qemu`, `seq` remains `0` in emulation.
+- **Photo ↔ Video rapid-switch & reboot resilience (`v0.4.4`)**: `H1` pauses cyclic `D0` pushes in Photo mode (`[0x0A03E5C3F8] == 0`) or mid-switch without `acre_cyc`/`del_cyc` churn; `H2` enters standby (`L1`, zero `F1`/`F2` SIO7 traffic, zero stale-gyro/cal latches, drain-only late callbacks, `BVRSVC` state `2..4` gate on public enqueue) and cleanly reseeds Shadow R6 from live Hall upon Video re-entry or `> 100 ms` gaps; `H3` bypasses sleeps strictly when `stop_req == 0 && movie_mode == 1`. On reboot, EL0 shows `Arming...`/`Wait idle...` instead of `Off stock OK`, yields bounded busy-idle polls back to `ST_POLL` with automatic retry, honors UI events during settle, retries early-boot `card.files` opens, handles `fx_sdk_take`/submit transport errors without wedging, and periodically refreshes live `ZV`/`-P` status while verifying cave magic via RW PA.
+- **Unicorn ARM64 & `zf-qemu` full-system lifecycle**: All 6 Unicorn binary suites (including direct `del_cyc` fault injection `E_CTX`/`E_NOEXS`/`sta_cyc` rollback, strict `H3` calibration isolation, and rapid Photo ↔ Video switch gating) and `zf-qemu` full-system testing passed (`Stock 24 ms` default `cycid = 0`, `io_fail = 7`; live `8 ms` switch `cycid = 32`, `cyc_state = 1`, `cyc_ticks = 693`, `cyc_d0 = 610`, non-truncated UI status `L5 F06 - D:- T289 N0 K0 G0 C1`; clean `Off` teardown to `cycid = 0`, `cyc_state = 0`, `magic = 0`, verbatim 3-hook restore). Because the BVR9 MCU peer is absent in `zf-qemu`, `seq` remains `0` in emulation.
 
 ### 3.4 Remaining Hardware Unknowns
 

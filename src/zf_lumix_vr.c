@@ -29,6 +29,11 @@
 #define SETTLE_POLLS            4u
 #define UPLOAD_CHUNK_BYTES      512u
 #define REQUIRED_IDLE_PASSES    2u
+#define MAX_ARM_IDLE_POLLS      8u
+#define ARM_RETRY_POLLS         4u
+#define SEL_RETRY_LIMIT         5u
+#define SEL_RETRY_POLLS         5u
+#define DIAG_POLL_PERIOD        10u
 #define MAX_RESTORE_RETRIES     3u
 #define MAX_CYC_WAIT_POLLS      64u
 #define MAX_IDLE_WAIT_POLLS     64u
@@ -124,6 +129,8 @@ enum {
     ST_RESTORE_FAILED,
     ST_SEL_SAVE,
     ST_SEL_MAINT,
+    ST_SEL_RETRY_LOAD,
+    ST_DIAG_MAGIC,
     ST_DIAG_FLAGS_FAULT,
     ST_DIAG_LC_TICK,
     ST_DIAG_SEQ,
@@ -196,7 +203,16 @@ static uint32_t    g_idle_wait_polls;
 static uint32_t    g_cfg_dirty;
 static uint32_t    g_sel_dirty;
 static uint32_t    g_settle_cnt;
+static uint32_t    g_arm_pending;
+static uint32_t    g_wait_idle;
+static uint32_t    g_pre_stock_ok;
+static uint32_t    g_user_touched;
+static uint32_t    g_sel_retry_left;
+static uint32_t    g_poll_empty_cnt;
+static uint32_t    g_diag_bg;
+static uint32_t    g_submit_errs;
 static uint32_t    g_stop_req;
+static char        g_last_status[FX_UI_TEXT];
 static ZfSel       g_sel;
 
 static uint32_t    g_sub_idx;
@@ -383,8 +399,8 @@ static void begin_current_sel_save(void) {
     zf_sel_begin_save(&g_sel, s_buf, len);
 }
 
-/* Front-loaded <= 44-byte status formatter (FX_UI_TEXT=48 -> 47 visible bytes; worst-case 44 B
- * across all uint32_t values; critical L/F/Z/D badges fit within the first 17 bytes). */
+/* Front-loaded <= 45-byte status formatter (FX_UI_TEXT=48 -> 47 visible bytes; worst-case 45 B
+ * across all uint32_t values; critical L/F/Z/V-P/D badges fit within the first 18 bytes). */
 static void fill_status_text(char *dst, uint32_t cap) {
     copy_str(dst, cap, "");
     if (g_failed) {
@@ -397,14 +413,24 @@ static void fill_status_text(char *dst, uint32_t cap) {
         return;
     }
     if (!g_armed) {
-        append_str(dst, cap, ZF_UI_STR("Off stock OK"));
+        if (g_mode == 0u) {
+            append_str(dst, cap, ZF_UI_STR("Off stock OK"));
+        } else if (g_wait_idle) {
+            append_str(dst, cap, ZF_UI_STR("Wait idle..."));
+        } else {
+            append_str(dst, cap, ZF_UI_STR("Arming..."));
+        }
         return;
     }
     append_str(dst, cap, ZF_UI_STR("L"));
     append_u32(dst, cap, (g_diag_lc <= 9u) ? g_diag_lc : 9u);
     append_str(dst, cap, ZF_UI_STR(" F"));
     append_hex2(dst, cap, g_diag_fault & 0xffu);
-    append_str(dst, cap, (g_diag_flags & (1u << 7)) ? ZF_UI_STR(" Z D:") : ZF_UI_STR(" - D:"));
+    if (g_diag_flags & (1u << 8)) {
+        append_str(dst, cap, (g_diag_flags & (1u << 7)) ? ZF_UI_STR(" ZV D:") : ZF_UI_STR(" -V D:"));
+    } else {
+        append_str(dst, cap, (g_diag_flags & (1u << 7)) ? ZF_UI_STR(" ZP D:") : ZF_UI_STR(" -P D:"));
+    }
     if (g_diag_det & 0xffu) {
         if (g_diag_det & (1u << 0)) append_str(dst, cap, ZF_UI_STR("W"));
         if (g_diag_det & (1u << 1)) append_str(dst, cap, ZF_UI_STR("T"));
@@ -424,6 +450,11 @@ static void fill_status_text(char *dst, uint32_t cap) {
     append_str(dst, cap, ZF_UI_STR(" G"));
     append_compact_u32(dst, cap, (uint32_t)g_diag_gap);
     append_str(dst, cap, (g_diag_flags & (1u << 2)) ? ZF_UI_STR(" C1") : ZF_UI_STR(" C0"));
+}
+
+static int str_equal(const char *a, const char *b) {
+    while (*a && *b && *a == *b) { ++a; ++b; }
+    return (*a == '\0' && *b == '\0');
 }
 
 static FxResult submit_ui(const FxServiceModule *api, uint32_t st) {
@@ -490,11 +521,14 @@ static FxResult submit_ui(const FxServiceModule *api, uint32_t st) {
         c.kind = FX_UI_ACTION;
         copy_str(c.label, (uint32_t)sizeof(c.label), ZF_UI_STR("Status"));
         fill_status_text(c.text, (uint32_t)sizeof(c.text));
+        copy_str(g_last_status, (uint32_t)sizeof(g_last_status), c.text);
     }
     return fx_sdk_ui(&g_client, api, &c);
 }
 
 static void start_disarm_sequence(void) {
+    g_arm_pending = 0u;
+    g_wait_idle = 0u;
     if (!g_armed && !g_magic_dirty && g_patched_cnt == 0u) {
         if (!g_in_rollback) g_failed = 0u;
         g_stage = g_stop_req ? ST_DONE : (g_ui_ready ? ST_REFRESH_STATUS : ST_UI_QUERY);
@@ -510,6 +544,8 @@ static void start_disarm_sequence(void) {
 
 static void fail_setup(uint32_t stage_id, uint32_t res_code) {
     g_failed = 1u;
+    g_arm_pending = 0u;
+    g_wait_idle = 0u;
     g_err_stage = stage_id;
     g_err_res = res_code;
     if (g_armed || g_magic_dirty || g_patched_cnt > 0u) {
@@ -569,6 +605,123 @@ static void finish_verified_disarm(void) {
     }
 }
 
+static int apply_ui_event(const FxUiEvent *ev) {
+    if (ev->event == FX_INPUT_CHANGE && ev->control == UI_MODE_ID) {
+        g_user_touched = 1u;
+        g_sel_retry_left = 0u;
+        if (ev->value < MODE_COUNT && ev->value != g_mode) {
+            g_mode = ev->value;
+            g_cfg_dirty = 1u;
+            g_sel_dirty = 1u;
+            g_arm_pending = (g_mode != 0u && !g_armed) ? 1u : 0u;
+            if (g_mode == 0u) g_wait_idle = 0u;
+            if (!g_armed && g_patched_cnt == 0u && !g_magic_dirty) {
+                g_failed = 0u;
+                g_err_stage = 0u;
+                g_err_res = 0u;
+            }
+        }
+        return 0;
+    }
+    if (ev->event == FX_INPUT_CHANGE && ev->control == UI_SPAN_ID) {
+        g_user_touched = 1u;
+        g_sel_retry_left = 0u;
+        if (ev->value < SPAN_COUNT && ev->value != g_span_idx) {
+            g_span_idx = ev->value;
+            g_cfg_dirty = 1u;
+            g_sel_dirty = 1u;
+            if (g_armed && g_failed && g_mode != 0u) {
+                g_failed = 0u;
+                g_err_stage = 0u;
+                g_err_res = 0u;
+            }
+        }
+        return 0;
+    }
+    if (ev->event == FX_INPUT_CHANGE && ev->control == UI_PROFILE_ID) {
+        g_user_touched = 1u;
+        g_sel_retry_left = 0u;
+        if (ev->value < PROFILE_COUNT && ev->value != g_profile) {
+            g_profile = ev->value;
+            g_cfg_dirty = 1u;
+            g_sel_dirty = 1u;
+            if (g_armed && g_failed && g_mode != 0u) {
+                g_failed = 0u;
+                g_err_stage = 0u;
+                g_err_res = 0u;
+            }
+        }
+        return 0;
+    }
+    if (ev->event == FX_INPUT_CHANGE && ev->control == UI_CADENCE_ID) {
+        g_user_touched = 1u;
+        g_sel_retry_left = 0u;
+        if (ev->value < CADENCE_COUNT && ev->value != g_cadence_idx) {
+            g_cadence_idx = ev->value;
+            g_cfg_dirty = 1u;
+            g_sel_dirty = 1u;
+            if (g_armed && g_failed && g_mode != 0u) {
+                g_failed = 0u;
+                g_err_stage = 0u;
+                g_err_res = 0u;
+            }
+        }
+        return 0;
+    }
+    if ((ev->event == FX_INPUT_ACTIVATE || ev->event == FX_INPUT_ACCEPT) &&
+        ev->control == UI_STATUS_ID) {
+        if (g_failed) {
+            if (g_mode == 0u && (g_armed || g_patched_cnt > 0u || g_magic_dirty)) {
+                start_disarm_sequence();
+            } else if (!g_armed && g_patched_cnt == 0u && !g_magic_dirty) {
+                g_failed = 0u;
+                g_err_stage = 0u;
+                g_err_res = 0u;
+                g_io_retries = 0u;
+                g_wait_idle = 0u;
+                if (g_mode != 0u) {
+                    g_cfg_dirty = 0u;
+                    g_arm_pending = 1u;
+                    g_idle_pass = 0u;
+                    g_idle_wait_polls = 0u;
+                    g_stage = ST_IDLE_MOVIE;
+                } else {
+                    g_stage = ST_REFRESH_STATUS;
+                }
+            } else if (g_armed && g_mode != 0u) {
+                g_failed = 0u;
+                g_err_stage = 0u;
+                g_err_res = 0u;
+                g_stage = ST_SYNC_MODE;
+            } else {
+                start_disarm_sequence();
+            }
+        } else if (g_armed) {
+            g_diag_bg = 0u;
+            g_stage = ST_DIAG_MAGIC;
+        } else if (g_mode != 0u) {
+            g_arm_pending = 1u;
+            g_wait_idle = 0u;
+            g_idle_pass = 0u;
+            g_idle_wait_polls = 0u;
+            g_stage = ST_IDLE_MOVIE;
+        } else {
+            g_stage = ST_REFRESH_STATUS;
+        }
+        return 1;
+    }
+    if (ev->event == FX_INPUT_FOCUS && ev->control == UI_STATUS_ID) {
+        if (g_armed && !g_failed) {
+            g_diag_bg = 0u;
+            g_stage = ST_DIAG_MAGIC;
+        } else {
+            g_stage = ST_REFRESH_STATUS;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void handle_reply(const FxServiceReply *rp) {
     const uint32_t st = g_stage;
     switch (st) {
@@ -589,8 +742,23 @@ static void handle_reply(const FxServiceReply *rp) {
         if (!zf_sel_reply(&g_sel, rp)) {
             if (g_sel.rd_n > 0u && parse_sel_bytes(g_sel.rd, g_sel.rd_n)) {
                 zf_sel_restored(&g_sel);
+                g_sel_retry_left = 0u;
+            } else if (g_sel.files_h == 0u) {
+                g_sel_retry_left = SEL_RETRY_LIMIT;
             }
             g_stage = ST_UI_QUERY;
+        }
+        break;
+    case ST_SEL_RETRY_LOAD:
+        if (!zf_sel_reply(&g_sel, rp)) {
+            if (g_sel.files_h != 0u) g_sel_retry_left = 0u;
+            if (!g_user_touched && g_sel.rd_n > 0u && parse_sel_bytes(g_sel.rd, g_sel.rd_n)) {
+                zf_sel_restored(&g_sel);
+                g_arm_pending = (g_mode != 0u) ? 1u : 0u;
+                g_stage = ST_UI_MODE;
+            } else {
+                g_stage = ST_POLL;
+            }
         }
         break;
     case ST_UI_QUERY:
@@ -609,44 +777,103 @@ static void handle_reply(const FxServiceReply *rp) {
     case ST_UI_CADENCE: g_stage = ST_UI_STATUS; break;
     case ST_UI_STATUS:
         g_ui_ready = 1u;
-        if (g_failed || g_mode == 0u) {
+        if (g_failed || g_mode == 0u || g_armed) {
+            g_arm_pending = 0u;
             g_stage = ST_POLL;
         } else {
+            g_arm_pending = 1u;
             g_settle_cnt = 0u;
             g_stage = ST_SETTLE;
         }
         break;
     case ST_SETTLE:
+        if (rp->result == FX_OK && rp->bytes >= (uint32_t)sizeof(FxUiEvent)) {
+            FxUiEvent ev;
+            for (uint32_t i = 0u; i < (uint32_t)sizeof(ev); ++i) ((uint8_t *)&ev)[i] = rp->data[i];
+            if (apply_ui_event(&ev)) break;
+            if (g_sel_dirty || g_mode == 0u) {
+                g_stage = ST_POLL;
+                break;
+            }
+        }
         if (++g_settle_cnt >= SETTLE_POLLS) {
-            g_idle_pass = 0u;
-            g_stage = ST_IDLE_MOVIE;
+            if (g_mode != 0u && !g_armed && !g_failed) {
+                g_idle_pass = 0u;
+                g_idle_wait_polls = 0u;
+                g_stage = ST_IDLE_MOVIE;
+            } else {
+                g_stage = ST_POLL;
+            }
         }
         break;
 
     case ST_IDLE_MOVIE:
         if (rp->result != FX_OK) { fail_setup(st, (uint32_t)rp->result); break; }
-        if ((uint32_t)rp->value[0] == 0u) g_stage = ST_IDLE_OUTSTANDING;
-        else g_idle_pass = 0u;
+        if ((uint32_t)rp->value[0] == 0u) {
+            g_stage = ST_IDLE_OUTSTANDING;
+        } else {
+            g_idle_pass = 0u;
+            if (++g_idle_wait_polls >= MAX_ARM_IDLE_POLLS) {
+                g_wait_idle = 1u;
+                g_arm_pending = 1u;
+                g_poll_empty_cnt = 0u;
+                g_stage = ST_REFRESH_STATUS;
+            }
+        }
         break;
     case ST_IDLE_OUTSTANDING:
         if (rp->result != FX_OK) { fail_setup(st, (uint32_t)rp->result); break; }
-        if ((uint32_t)rp->value[0] == 0u) g_stage = ST_IDLE_MTS;
-        else { g_idle_pass = 0u; g_stage = ST_IDLE_MOVIE; }
+        if ((uint32_t)rp->value[0] == 0u) {
+            g_stage = ST_IDLE_MTS;
+        } else {
+            g_idle_pass = 0u;
+            if (++g_idle_wait_polls >= MAX_ARM_IDLE_POLLS) {
+                g_wait_idle = 1u;
+                g_arm_pending = 1u;
+                g_poll_empty_cnt = 0u;
+                g_stage = ST_REFRESH_STATUS;
+            } else {
+                g_stage = ST_IDLE_MOVIE;
+            }
+        }
         break;
     case ST_IDLE_MTS:
         if (rp->result != FX_OK) { fail_setup(st, (uint32_t)rp->result); break; }
-        if ((uint32_t)rp->value[0] == 0u) g_stage = ST_IDLE_CAPTURE;
-        else { g_idle_pass = 0u; g_stage = ST_IDLE_MOVIE; }
+        if ((uint32_t)rp->value[0] == 0u) {
+            g_stage = ST_IDLE_CAPTURE;
+        } else {
+            g_idle_pass = 0u;
+            if (++g_idle_wait_polls >= MAX_ARM_IDLE_POLLS) {
+                g_wait_idle = 1u;
+                g_arm_pending = 1u;
+                g_poll_empty_cnt = 0u;
+                g_stage = ST_REFRESH_STATUS;
+            } else {
+                g_stage = ST_IDLE_MOVIE;
+            }
+        }
         break;
     case ST_IDLE_CAPTURE:
         if (rp->result != FX_OK) { fail_setup(st, (uint32_t)rp->result); break; }
         if ((uint32_t)rp->value[0] == 0u) {
-            if (++g_idle_pass < REQUIRED_IDLE_PASSES) g_stage = ST_IDLE_MOVIE;
-            else if (g_cave_up && g_cave_h != 0u) { g_upload_off = 0u; g_stage = ST_UPLOAD_CAVE; }
-            else { g_sub_idx = 0u; g_stage = ST_CAVE_XL_R; }
+            if (++g_idle_pass < REQUIRED_IDLE_PASSES) {
+                g_stage = ST_IDLE_MOVIE;
+            } else {
+                g_wait_idle = 0u;
+                g_idle_wait_polls = 0u;
+                if (g_cave_up && g_cave_h != 0u) { g_upload_off = 0u; g_stage = ST_UPLOAD_CAVE; }
+                else { g_sub_idx = 0u; g_pre_stock_ok = 0u; g_stage = ST_CAVE_XL_R; }
+            }
         } else {
             g_idle_pass = 0u;
-            g_stage = ST_IDLE_MOVIE;
+            if (++g_idle_wait_polls >= MAX_ARM_IDLE_POLLS) {
+                g_wait_idle = 1u;
+                g_arm_pending = 1u;
+                g_poll_empty_cnt = 0u;
+                g_stage = ST_REFRESH_STATUS;
+            } else {
+                g_stage = ST_IDLE_MOVIE;
+            }
         }
         break;
 
@@ -681,10 +908,13 @@ static void handle_reply(const FxServiceReply *rp) {
         if (rp->result != FX_OK) { fail_setup(st, (uint32_t)rp->result); break; }
         const uint32_t cur = (uint32_t)rp->value[0];
         const int fresh = (!g_cave_up && !g_armed && g_patched_cnt == 0u);
-        if (cur != zf_l3_text_patches[g_sub_idx].orig_w &&
-            (fresh || cur != zf_l3_text_patches[g_sub_idx].new_w)) {
-            fail_setup(st, FX_INTEGRITY);
-            break;
+        if (g_sub_idx == 0u) g_pre_stock_ok = fresh ? 1u : 0u;
+        if (cur != zf_l3_text_patches[g_sub_idx].orig_w) {
+            g_pre_stock_ok = 0u;
+            if (fresh || cur != zf_l3_text_patches[g_sub_idx].new_w) {
+                fail_setup(st, FX_INTEGRITY);
+                break;
+            }
         }
         if (++g_sub_idx < PATCH_COUNT) g_stage = ST_PRE_XL_R;
         else { g_sub_idx = 0u; g_stage = ST_PRE_EXT_RD; }
@@ -718,10 +948,14 @@ static void handle_reply(const FxServiceReply *rp) {
             break;
         }
         /* Window-3 DRAM past 0x412667A4 is not boot-copied or zeroed on real Zf LPDDR4X silicon,
-         * so cold-boot noise is expected and safely overwritten by ST_UPLOAD_CAVE (all 24,120 B
-         * of .hdr + zeroed .state + .text + .rodata). Reject only live/known module magic words. */
+         * so cold-boot noise (and own stale ZF_L3_MAGIC after warm reboot / truncated shutdown,
+         * ONLY when fresh ST_PRE_RD proved all 3 hooks verbatim stock) is safely overwritten by
+         * ST_UPLOAD_CAVE. Always reject foreign module magics ('ZLCL'/'ZFVH'). */
         const uint32_t w0 = (uint32_t)rp->value[0];
-        if (w0 == ZF_L3_MAGIC || w0 == 0x5a4c434cu || w0 == 0x5a465648u) {
+        const int foreign = (w0 == 0x5a4c434cu || w0 == 0x5a465648u);
+        const int own_live = (w0 == ZF_L3_MAGIC) &&
+                             !(g_pre_stock_ok && !g_cave_up && !g_armed && g_patched_cnt == 0u);
+        if (foreign || own_live) {
             fail_setup(st, FX_INTEGRITY);
             break;
         }
@@ -832,9 +1066,13 @@ static void handle_reply(const FxServiceReply *rp) {
             break;
         }
         g_armed = 1u;
+        g_arm_pending = 0u;
+        g_wait_idle = 0u;
         g_magic_dirty = 0u;
         g_cfg_dirty = 0u;
-        g_stage = ST_DIAG_FLAGS_FAULT;
+        g_poll_empty_cnt = 0u;
+        g_diag_bg = 0u;
+        g_stage = ST_DIAG_MAGIC;
         break;
 
     case ST_SYNC_MODE:
@@ -856,7 +1094,8 @@ static void handle_reply(const FxServiceReply *rp) {
     case ST_SYNC_CLN:
         if (rp->result != FX_OK) { g_failed = 1u; g_err_stage = st; g_err_res = (uint32_t)rp->result; g_stage = ST_REFRESH_STATUS; break; }
         g_cfg_dirty = 0u;
-        g_stage = ST_DIAG_FLAGS_FAULT;
+        g_diag_bg = 0u;
+        g_stage = ST_DIAG_MAGIC;
         break;
 
     case ST_DISARM_CAVE_XL_R:
@@ -1019,7 +1258,10 @@ static void handle_reply(const FxServiceReply *rp) {
                 start_disarm_sequence();
             } else if (g_mode != 0u && !g_armed && !g_failed) {
                 g_cfg_dirty = 0u;
+                g_arm_pending = 1u;
+                g_wait_idle = 0u;
                 g_idle_pass = 0u;
+                g_idle_wait_polls = 0u;
                 g_stage = ST_IDLE_MOVIE;
             } else if (g_armed && !g_failed && g_cfg_dirty) {
                 g_stage = ST_SYNC_MODE;
@@ -1035,6 +1277,24 @@ static void handle_reply(const FxServiceReply *rp) {
         }
         break;
 
+    case ST_DIAG_MAGIC:
+        if (rp->result != FX_OK) {
+            g_stage = g_diag_bg ? ST_POLL : ST_REFRESH_STATUS;
+            break;
+        }
+        if ((uint32_t)rp->value[0] != ZF_L3_MAGIC) {
+            g_diag_flags = 0u;
+            g_diag_fault = 0u;
+            g_diag_lc = 0u;
+            g_diag_ticks = 0u;
+            g_diag_seq = 0u;
+            g_diag_det = 0u;
+            g_diag_cyc_push = 0u;
+            fail_setup(st, FX_INTEGRITY);
+            break;
+        }
+        g_stage = ST_DIAG_FLAGS_FAULT;
+        break;
     case ST_DIAG_FLAGS_FAULT:
         if (rp->result == FX_OK) {
             const uint64_t v = rp->value[0];
@@ -1080,10 +1340,17 @@ static void handle_reply(const FxServiceReply *rp) {
         if (rp->result == FX_OK) {
             g_diag_cyc_push = (uint32_t)(rp->value[0] >> 32);
         }
-        g_stage = ST_REFRESH_STATUS;
+        if (g_diag_bg) {
+            char cur_txt[FX_UI_TEXT];
+            fill_status_text(cur_txt, (uint32_t)sizeof(cur_txt));
+            g_stage = str_equal(cur_txt, g_last_status) ? ST_POLL : ST_REFRESH_STATUS;
+        } else {
+            g_stage = ST_REFRESH_STATUS;
+        }
         break;
 
     case ST_REFRESH_STATUS:
+        g_diag_bg = 0u;
         if (g_stop_req) {
             start_disarm_sequence();
         } else {
@@ -1099,98 +1366,168 @@ static void handle_reply(const FxServiceReply *rp) {
         if (rp->result == FX_OK && rp->bytes >= (uint32_t)sizeof(FxUiEvent)) {
             FxUiEvent ev;
             for (uint32_t i = 0u; i < (uint32_t)sizeof(ev); ++i) ((uint8_t *)&ev)[i] = rp->data[i];
-            if (ev.event == FX_INPUT_CHANGE && ev.control == UI_MODE_ID) {
-                if (ev.value < MODE_COUNT && ev.value != g_mode) {
-                    g_mode = ev.value;
-                    g_cfg_dirty = 1u;
-                    g_sel_dirty = 1u;
-                    if (!g_armed && g_patched_cnt == 0u && !g_magic_dirty) {
-                        g_failed = 0u;
-                        g_err_stage = 0u;
-                        g_err_res = 0u;
-                    }
-                }
-            } else if (ev.event == FX_INPUT_CHANGE && ev.control == UI_SPAN_ID) {
-                if (ev.value < SPAN_COUNT && ev.value != g_span_idx) {
-                    g_span_idx = ev.value;
-                    g_cfg_dirty = 1u;
-                    g_sel_dirty = 1u;
-                    if (g_armed && g_failed && g_mode != 0u) {
-                        g_failed = 0u;
-                        g_err_stage = 0u;
-                        g_err_res = 0u;
-                    }
-                }
-            } else if (ev.event == FX_INPUT_CHANGE && ev.control == UI_PROFILE_ID) {
-                if (ev.value < PROFILE_COUNT && ev.value != g_profile) {
-                    g_profile = ev.value;
-                    g_cfg_dirty = 1u;
-                    g_sel_dirty = 1u;
-                    if (g_armed && g_failed && g_mode != 0u) {
-                        g_failed = 0u;
-                        g_err_stage = 0u;
-                        g_err_res = 0u;
-                    }
-                }
-            } else if (ev.event == FX_INPUT_CHANGE && ev.control == UI_CADENCE_ID) {
-                if (ev.value < CADENCE_COUNT && ev.value != g_cadence_idx) {
-                    g_cadence_idx = ev.value;
-                    g_cfg_dirty = 1u;
-                    g_sel_dirty = 1u;
-                    if (g_armed && g_failed && g_mode != 0u) {
-                        g_failed = 0u;
-                        g_err_stage = 0u;
-                        g_err_res = 0u;
-                    }
-                }
-            } else if ((ev.event == FX_INPUT_ACTIVATE || ev.event == FX_INPUT_ACCEPT) &&
-                       ev.control == UI_STATUS_ID) {
-                if (g_failed) {
-                    if (g_mode == 0u && (g_armed || g_patched_cnt > 0u || g_magic_dirty)) {
-                        /* Retry verified teardown without dropping patch ownership */
-                        start_disarm_sequence();
-                    } else if (!g_armed && g_patched_cnt == 0u && !g_magic_dirty) {
-                        /* Clean reset and retry from preflight/idle */
-                        g_failed = 0u;
-                        g_err_stage = 0u;
-                        g_err_res = 0u;
-                        g_io_retries = 0u;
-                        if (g_mode != 0u) {
-                            g_cfg_dirty = 0u;
-                            g_idle_pass = 0u;
-                            g_stage = ST_IDLE_MOVIE;
-                        } else {
-                            g_stage = ST_REFRESH_STATUS;
-                        }
-                    } else if (g_armed && g_mode != 0u) {
-                        /* Retry live config sync after transient sync failure */
-                        g_failed = 0u;
-                        g_err_stage = 0u;
-                        g_err_res = 0u;
-                        g_stage = ST_SYNC_MODE;
-                    } else {
-                        /* Partial rollback with mode != 0: finish disarm cleanly first */
-                        start_disarm_sequence();
-                    }
-                } else if (g_armed) {
-                    g_stage = ST_DIAG_FLAGS_FAULT;
-                } else {
-                    g_stage = ST_REFRESH_STATUS;
-                }
-                break;
-            } else if (ev.event == FX_INPUT_FOCUS && ev.control == UI_STATUS_ID) {
-                if (g_armed && !g_failed) g_stage = ST_DIAG_FLAGS_FAULT;
-                else g_stage = ST_REFRESH_STATUS;
-                break;
-            }
+            g_poll_empty_cnt = 0u;
+            (void)apply_ui_event(&ev);
         } else if (zf_sel_maint_pending(&g_sel)) {
             zf_sel_begin_maint(&g_sel);
             g_stage = ST_SEL_MAINT;
+        } else {
+            g_poll_empty_cnt++;
+            if (g_arm_pending && g_mode != 0u && !g_armed && !g_failed &&
+                g_poll_empty_cnt >= ARM_RETRY_POLLS) {
+                g_poll_empty_cnt = 0u;
+                g_idle_pass = 0u;
+                g_idle_wait_polls = 0u;
+                g_stage = ST_IDLE_MOVIE;
+            } else if (!g_user_touched && !g_armed && !g_failed && g_mode == 0u &&
+                       g_sel_retry_left > 0u && g_poll_empty_cnt >= SEL_RETRY_POLLS) {
+                g_poll_empty_cnt = 0u;
+                g_sel_retry_left--;
+                zf_sel_begin_load(&g_sel, "zlvr");
+                g_stage = ST_SEL_RETRY_LOAD;
+            } else if (g_armed && !g_failed && g_cave_pa != 0u &&
+                       g_poll_empty_cnt >= DIAG_POLL_PERIOD) {
+                g_poll_empty_cnt = 0u;
+                g_diag_bg = 1u;
+                g_stage = ST_DIAG_MAGIC;
+            }
         }
         break;
 
     default:
         break;
+    }
+}
+
+static FxResult submit_stage(const FxServiceModule *api) {
+    switch (g_stage) {
+    case ST_OPEN_TRANS: return fx_sdk_open(&g_client, api, "core.translation", 1u);
+    case ST_OPEN_MACH:  return fx_sdk_open(&g_client, api, "core.machine", 1u);
+    case ST_SEL_LOAD:
+    case ST_SEL_SAVE:
+    case ST_SEL_MAINT:
+    case ST_SEL_RETRY_LOAD: return zf_sel_submit(&g_sel, &g_client, api);
+    case ST_UI_QUERY:   return fx_sdk_ui_query(&g_client, api, 0u);
+    case ST_UI_PAGE:
+    case ST_UI_MODE:
+    case ST_UI_SPAN:
+    case ST_UI_PROFILE:
+    case ST_UI_CADENCE:
+    case ST_UI_STATUS:
+    case ST_REFRESH_STATUS: return submit_ui(api, g_stage);
+    case ST_SETTLE:
+    case ST_POLL: return fx_sdk_events(&g_client, api);
+    case ST_IDLE_MOVIE:
+    case ST_DISARM_IDLE_MW:  return submit_mach_read(api, ZF_FW_MOVIE_WORK, 4u);
+    case ST_IDLE_OUTSTANDING:
+    case ST_DISARM_IDLE_MO:  return submit_mach_read(api, ZF_FW_MOVIE_OUTSTANDING, 4u);
+    case ST_IDLE_MTS:
+    case ST_DISARM_IDLE_MTS: return submit_mach_read(api, ZF_FW_MOVIE_TASK_STATE, 4u);
+    case ST_IDLE_CAPTURE:
+    case ST_DISARM_IDLE_CW:  return submit_mach_read(api, ZF_FW_CAPTURE_WORK, 4u);
+    case ST_CAVE_XL_R:       return submit_xl_read(api, ZF_L3_CAVE_VA + (uint64_t)g_sub_idx * 0x1000u);
+    case ST_CAVE_XL_W:       return submit_xl_write(api, g_cave_pages[g_sub_idx]);
+    case ST_DISARM_CAVE_XL_R:return submit_xl_read(api, ZF_L3_CAVE_VA);
+    case ST_DISARM_CAVE_XL_W:return submit_xl_write(api, g_cave_pa);
+    case ST_PUB_VERIFY:
+    case ST_DISARM_MAGIC_RD: return submit_mach_read(api, ZF_L3_CAVE_VA + ZF_L3_OFF_MAGIC, 4u);
+    case ST_DECL_CAVE: {
+        FxBindingInfo b;
+        uint8_t *z = (uint8_t *)&b;
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(b); ++i) z[i] = 0u;
+        b.kind = FX_BIND_TABLE;
+        b.abi = FX_CALL_BYTES;
+        b.version = 1u;
+        b.flags = FX_BIND_READ | FX_BIND_WRITE;
+        b.capabilities = FX_SDK_NATIVE;
+        b.bytes = ZF_L3_CAVE_BYTES;
+        b.address = g_cave_pa;
+        copy_str(b.name, (uint32_t)sizeof(b.name), "zf.c301.l3r6.c4");
+        return fx_sdk_declare(&g_client, api, &b);
+    }
+    case ST_OPEN_CAVE: return fx_sdk_open(&g_client, api, "zf.c301.l3r6.c4", 1u);
+    case ST_CHECK_CAVE_CLAIM: return submit_mach_read(api, ZF_L3_CAVE_VA, 4u);
+    case ST_UPLOAD_CAVE: {
+        uint32_t step = ZF_L3_PAYLOAD_BYTES - g_upload_off;
+        if (step > UPLOAD_CHUNK_BYTES) step = UPLOAD_CHUNK_BYTES;
+        return fx_sdk_platform(&g_client, api, FX_BIND_STORE, g_cave_h, g_upload_off, step,
+                               zf_l3_cave_payload + g_upload_off, step);
+    }
+    case ST_HDR_RWPA:    return submit_mach_write(api, g_cave_pa + ZF_L3_OFF_RW_PA, g_cave_pa, 8u);
+    case ST_HDR_MODE:
+    case ST_SYNC_MODE:   return submit_mach_write(api, g_cave_pa + ZF_L3_OFF_MODE, g_mode, 4u);
+    case ST_HDR_SPAN:
+    case ST_SYNC_SPAN:   return submit_mach_write(api, g_cave_pa + ZF_L3_OFF_SPAN, SPAN_VALUES[g_span_idx], 4u);
+    case ST_HDR_PROFILE:
+    case ST_SYNC_PROFILE:return submit_mach_write(api, g_cave_pa + ZF_L3_OFF_PROFILE, g_profile, 4u);
+    case ST_HDR_CADENCE:
+    case ST_SYNC_CADENCE:return submit_mach_write(api, g_cave_pa + ZF_L3_OFF_CADENCE_STOP,
+                                                  CADENCE_VALUES[g_cadence_idx], 4u);
+    case ST_DISARM_STOP_REQ:return submit_mach_write(api, g_cave_pa + ZF_L3_OFF_CADENCE_STOP,
+                                                     (1u << 16), 4u);
+    case ST_DISARM_CYC_WAIT:return submit_mach_read(api, g_cave_pa + ZF_L3_OFF_CYCID, 4u);
+    case ST_DISARM_CYC_STATE:return submit_mach_read(api, g_cave_pa + ZF_L3_OFF_CYC_STATE_GEN, 8u);
+    case ST_CAVE_CLN:    return submit_mach_clean(api, g_cave_pa, ZF_L3_PAYLOAD_BYTES);
+    case ST_CAVE_ISYNC:  return submit_mach_isync(api, ZF_L3_CAVE_VA, ZF_L3_PAYLOAD_BYTES);
+    case ST_PRE_XL_R:
+    case ST_PATCH_XL_R:  return submit_xl_read(api, zf_l3_text_patches[g_sub_idx].va);
+    case ST_PRE_XL_W:
+    case ST_PATCH_XL_W:  return submit_xl_write(api, g_patch_pas[g_sub_idx]);
+    case ST_PRE_RD:
+    case ST_PATCH_RD:
+    case ST_PATCH_VERIFY:
+    case ST_UNPATCH_RD:  return submit_mach_read(api, zf_l3_text_patches[g_sub_idx].va, 4u);
+    case ST_PRE_EXT_RD:  return submit_mach_read(api, zf_l3_extra_preimages[g_sub_idx].va, 4u);
+    case ST_PATCH_WR:    return submit_mach_write(api, g_patch_pas[g_sub_idx], zf_l3_text_patches[g_sub_idx].new_w, 4u);
+    case ST_PATCH_CLN:
+    case ST_UNPATCH_CLN: return submit_mach_clean(api, g_patch_pas[g_sub_idx], 4u);
+    case ST_PATCH_ISYNC:
+    case ST_UNPATCH_ISYNC:return submit_mach_isync(api, zf_l3_text_patches[g_sub_idx].va, 4u);
+    case ST_PUB_MAGIC:   return submit_mach_write(api, g_cave_pa + ZF_L3_OFF_MAGIC, ZF_L3_MAGIC, 4u);
+    case ST_DISARM_MAGIC:return submit_mach_write(api, g_cave_pa + ZF_L3_OFF_MAGIC, 0u, 4u);
+    case ST_PUB_CLN:
+    case ST_SYNC_CLN:
+    case ST_DISARM_STOP_CLN:
+    case ST_DISARM_MAGIC_CLN: return submit_mach_clean(api, g_cave_pa, ZF_L3_HDR_BYTES);
+    case ST_UNPATCH_WR:  return submit_mach_write(api, g_patch_pas[g_sub_idx], zf_l3_text_patches[g_sub_idx].orig_w, 4u);
+    case ST_DIAG_MAGIC:       return g_cave_pa ? submit_mach_read(api, g_cave_pa + ZF_L3_OFF_MAGIC, 4u) : FX_STATE;
+    case ST_DIAG_FLAGS_FAULT: return g_cave_pa ? submit_mach_read(api, g_cave_pa + ZF_L3_OFF_FLAGS_FAULT, 8u) : FX_STATE;
+    case ST_DIAG_LC_TICK:     return g_cave_pa ? submit_mach_read(api, g_cave_pa + ZF_L3_OFF_LC_TICK, 8u) : FX_STATE;
+    case ST_DIAG_SEQ:         return g_cave_pa ? submit_mach_read(api, g_cave_pa + ZF_L3_OFF_SEQ_EPOCH, 4u) : FX_STATE;
+    case ST_DIAG_CAL:         return g_cave_pa ? submit_mach_read(api, g_cave_pa + ZF_L3_OFF_CAL_SLOPE_BIAS, 4u) : FX_STATE;
+    case ST_DIAG_SHAD_GAP:    return g_cave_pa ? submit_mach_read(api, g_cave_pa + ZF_L3_OFF_SHAD_GAP_DV, 4u) : FX_STATE;
+    case ST_DIAG_DET_FLAGS:   return g_cave_pa ? submit_mach_read(api, g_cave_pa + ZF_L3_OFF_DET_FLAGS, 8u) : FX_STATE;
+    case ST_DIAG_CYC_STATS:   return g_cave_pa ? submit_mach_read(api, g_cave_pa + ZF_L3_OFF_CYC_STATS, 8u) : FX_STATE;
+    default: return FX_OK;
+    }
+}
+
+static void handle_transport_error(uint32_t st, FxResult err) {
+    if (is_disarm_stage(st) && st != ST_DONE && st != ST_RESTORE_FAILED) {
+        restore_step_fail(st, (uint32_t)err, st);
+    } else if (st == ST_SEL_LOAD) {
+        g_sel.op = ZF_SEL_OP_IDLE;
+        g_sel_retry_left = SEL_RETRY_LIMIT;
+        g_stage = ST_UI_QUERY;
+    } else if (st == ST_SEL_RETRY_LOAD || st == ST_SEL_SAVE || st == ST_SEL_MAINT) {
+        g_sel.op = ZF_SEL_OP_IDLE;
+        g_sel_dirty = 0u;
+        g_stage = ST_POLL;
+    } else if (st == ST_REFRESH_STATUS || (st >= ST_DIAG_MAGIC && st <= ST_DIAG_CYC_STATS)) {
+        g_diag_bg = 0u;
+        g_stage = ST_POLL;
+    } else if (st == ST_UI_QUERY || (st >= ST_UI_PAGE && st <= ST_UI_STATUS)) {
+        if (++g_submit_errs > MAX_RESTORE_RETRIES) {
+            g_submit_errs = 0u;
+            g_failed = 1u;
+            g_err_stage = st;
+            g_err_res = (uint32_t)err;
+            g_stage = g_stop_req ? ST_DONE : ST_POLL;
+        }
+    } else if (st == ST_POLL || st == ST_SETTLE) {
+        /* Transient poll submit error: stay in POLL/SETTLE cleanly without corrupting state */
+    } else {
+        fail_setup(st, (uint32_t)err);
     }
 }
 
@@ -1214,7 +1551,13 @@ int fenestra_module_entry(const FxModuleServices *base) {
         FxServiceReply rp;
         const FxResult tr = fx_sdk_take(&g_client, api, &rp);
         if (tr == FX_BUSY) return 0;
-        if (tr == FX_OK) handle_reply(&rp);
+        if (tr == FX_OK) {
+            g_submit_errs = 0u;
+            handle_reply(&rp);
+        } else {
+            g_client.pending = 0u;
+            handle_transport_error(g_stage, tr);
+        }
     }
 
     if (g_stop_req && !g_client.pending && !is_disarm_stage(g_stage)) {
@@ -1231,7 +1574,10 @@ int fenestra_module_entry(const FxModuleServices *base) {
             start_disarm_sequence();
         } else if (g_mode != 0u && !g_armed && !g_failed) {
             g_cfg_dirty = 0u;
+            g_arm_pending = 1u;
+            g_wait_idle = 0u;
             g_idle_pass = 0u;
+            g_idle_wait_polls = 0u;
             g_stage = ST_IDLE_MOVIE;
         } else if (g_armed && !g_failed) {
             g_stage = ST_SYNC_MODE;
@@ -1246,105 +1592,17 @@ int fenestra_module_entry(const FxModuleServices *base) {
         else restore_step_fail(g_stage, FX_STATE, g_stage);
     }
 
-    switch (g_stage) {
-    case ST_OPEN_TRANS: (void)fx_sdk_open(&g_client, api, "core.translation", 1u); break;
-    case ST_OPEN_MACH:  (void)fx_sdk_open(&g_client, api, "core.machine", 1u); break;
-    case ST_SEL_LOAD:
-    case ST_SEL_SAVE:
-    case ST_SEL_MAINT:  (void)zf_sel_submit(&g_sel, &g_client, api); break;
-    case ST_UI_QUERY:   (void)fx_sdk_ui_query(&g_client, api, 0u); break;
-    case ST_UI_PAGE:
-    case ST_UI_MODE:
-    case ST_UI_SPAN:
-    case ST_UI_PROFILE:
-    case ST_UI_CADENCE:
-    case ST_UI_STATUS:
-    case ST_REFRESH_STATUS: (void)submit_ui(api, g_stage); break;
-    case ST_SETTLE:
-    case ST_POLL: (void)fx_sdk_events(&g_client, api); break;
-    case ST_IDLE_MOVIE:
-    case ST_DISARM_IDLE_MW:  (void)submit_mach_read(api, ZF_FW_MOVIE_WORK, 4u); break;
-    case ST_IDLE_OUTSTANDING:
-    case ST_DISARM_IDLE_MO:  (void)submit_mach_read(api, ZF_FW_MOVIE_OUTSTANDING, 4u); break;
-    case ST_IDLE_MTS:
-    case ST_DISARM_IDLE_MTS: (void)submit_mach_read(api, ZF_FW_MOVIE_TASK_STATE, 4u); break;
-    case ST_IDLE_CAPTURE:
-    case ST_DISARM_IDLE_CW:  (void)submit_mach_read(api, ZF_FW_CAPTURE_WORK, 4u); break;
-    case ST_CAVE_XL_R:       (void)submit_xl_read(api, ZF_L3_CAVE_VA + (uint64_t)g_sub_idx * 0x1000u); break;
-    case ST_CAVE_XL_W:       (void)submit_xl_write(api, g_cave_pages[g_sub_idx]); break;
-    case ST_DISARM_CAVE_XL_R:(void)submit_xl_read(api, ZF_L3_CAVE_VA); break;
-    case ST_DISARM_CAVE_XL_W:(void)submit_xl_write(api, g_cave_pa); break;
-    case ST_PUB_VERIFY:
-    case ST_DISARM_MAGIC_RD: (void)submit_mach_read(api, ZF_L3_CAVE_VA + ZF_L3_OFF_MAGIC, 4u); break;
-    case ST_DECL_CAVE: {
-        FxBindingInfo b;
-        uint8_t *z = (uint8_t *)&b;
-        for (uint32_t i = 0u; i < (uint32_t)sizeof(b); ++i) z[i] = 0u;
-        b.kind = FX_BIND_TABLE;
-        b.abi = FX_CALL_BYTES;
-        b.version = 1u;
-        b.flags = FX_BIND_READ | FX_BIND_WRITE;
-        b.capabilities = FX_SDK_NATIVE;
-        b.bytes = ZF_L3_CAVE_BYTES;
-        b.address = g_cave_pa;
-        copy_str(b.name, (uint32_t)sizeof(b.name), "zf.c301.l3r6.c4");
-        (void)fx_sdk_declare(&g_client, api, &b);
-        break;
+    if (g_stage == ST_DONE || g_stage == ST_RESTORE_FAILED) {
+        return 0;
     }
-    case ST_OPEN_CAVE: (void)fx_sdk_open(&g_client, api, "zf.c301.l3r6.c4", 1u); break;
-    case ST_CHECK_CAVE_CLAIM: (void)submit_mach_read(api, ZF_L3_CAVE_VA, 4u); break;
-    case ST_UPLOAD_CAVE: {
-        uint32_t step = ZF_L3_PAYLOAD_BYTES - g_upload_off;
-        if (step > UPLOAD_CHUNK_BYTES) step = UPLOAD_CHUNK_BYTES;
-        (void)fx_sdk_platform(&g_client, api, FX_BIND_STORE, g_cave_h, g_upload_off, step,
-                              zf_l3_cave_payload + g_upload_off, step);
-        break;
-    }
-    case ST_HDR_RWPA:    (void)submit_mach_write(api, g_cave_pa + ZF_L3_OFF_RW_PA, g_cave_pa, 8u); break;
-    case ST_HDR_MODE:
-    case ST_SYNC_MODE:   (void)submit_mach_write(api, g_cave_pa + ZF_L3_OFF_MODE, g_mode, 4u); break;
-    case ST_HDR_SPAN:
-    case ST_SYNC_SPAN:   (void)submit_mach_write(api, g_cave_pa + ZF_L3_OFF_SPAN, SPAN_VALUES[g_span_idx], 4u); break;
-    case ST_HDR_PROFILE:
-    case ST_SYNC_PROFILE:(void)submit_mach_write(api, g_cave_pa + ZF_L3_OFF_PROFILE, g_profile, 4u); break;
-    case ST_HDR_CADENCE:
-    case ST_SYNC_CADENCE:(void)submit_mach_write(api, g_cave_pa + ZF_L3_OFF_CADENCE_STOP,
-                                                 CADENCE_VALUES[g_cadence_idx], 4u); break;
-    case ST_DISARM_STOP_REQ:(void)submit_mach_write(api, g_cave_pa + ZF_L3_OFF_CADENCE_STOP,
-                                                    (1u << 16), 4u); break;
-    case ST_DISARM_CYC_WAIT:(void)submit_mach_read(api, g_cave_pa + ZF_L3_OFF_CYCID, 4u); break;
-    case ST_DISARM_CYC_STATE:(void)submit_mach_read(api, g_cave_pa + ZF_L3_OFF_CYC_STATE_GEN, 8u); break;
-    case ST_CAVE_CLN:    (void)submit_mach_clean(api, g_cave_pa, ZF_L3_PAYLOAD_BYTES); break;
-    case ST_CAVE_ISYNC:  (void)submit_mach_isync(api, ZF_L3_CAVE_VA, ZF_L3_PAYLOAD_BYTES); break;
-    case ST_PRE_XL_R:
-    case ST_PATCH_XL_R:  (void)submit_xl_read(api, zf_l3_text_patches[g_sub_idx].va); break;
-    case ST_PRE_XL_W:
-    case ST_PATCH_XL_W:  (void)submit_xl_write(api, g_patch_pas[g_sub_idx]); break;
-    case ST_PRE_RD:
-    case ST_PATCH_RD:
-    case ST_PATCH_VERIFY:
-    case ST_UNPATCH_RD:  (void)submit_mach_read(api, zf_l3_text_patches[g_sub_idx].va, 4u); break;
-    case ST_PRE_EXT_RD:  (void)submit_mach_read(api, zf_l3_extra_preimages[g_sub_idx].va, 4u); break;
-    case ST_PATCH_WR:    (void)submit_mach_write(api, g_patch_pas[g_sub_idx], zf_l3_text_patches[g_sub_idx].new_w, 4u); break;
-    case ST_PATCH_CLN:
-    case ST_UNPATCH_CLN: (void)submit_mach_clean(api, g_patch_pas[g_sub_idx], 4u); break;
-    case ST_PATCH_ISYNC:
-    case ST_UNPATCH_ISYNC:(void)submit_mach_isync(api, zf_l3_text_patches[g_sub_idx].va, 4u); break;
-    case ST_PUB_MAGIC:   (void)submit_mach_write(api, g_cave_pa + ZF_L3_OFF_MAGIC, ZF_L3_MAGIC, 4u); break;
-    case ST_DISARM_MAGIC:(void)submit_mach_write(api, g_cave_pa + ZF_L3_OFF_MAGIC, 0u, 4u); break;
-    case ST_PUB_CLN:
-    case ST_SYNC_CLN:
-    case ST_DISARM_STOP_CLN:
-    case ST_DISARM_MAGIC_CLN: (void)submit_mach_clean(api, g_cave_pa, ZF_L3_HDR_BYTES); break;
-    case ST_UNPATCH_WR:  (void)submit_mach_write(api, g_patch_pas[g_sub_idx], zf_l3_text_patches[g_sub_idx].orig_w, 4u); break;
-    case ST_DIAG_FLAGS_FAULT: (void)submit_mach_read(api, ZF_L3_CAVE_VA + ZF_L3_OFF_FLAGS_FAULT, 8u); break;
-    case ST_DIAG_LC_TICK:     (void)submit_mach_read(api, ZF_L3_CAVE_VA + ZF_L3_OFF_LC_TICK, 8u); break;
-    case ST_DIAG_SEQ:         (void)submit_mach_read(api, ZF_L3_CAVE_VA + ZF_L3_OFF_SEQ_EPOCH, 4u); break;
-    case ST_DIAG_CAL:         (void)submit_mach_read(api, ZF_L3_CAVE_VA + ZF_L3_OFF_CAL_SLOPE_BIAS, 4u); break;
-    case ST_DIAG_SHAD_GAP:    (void)submit_mach_read(api, ZF_L3_CAVE_VA + ZF_L3_OFF_SHAD_GAP_DV, 4u); break;
-    case ST_DIAG_DET_FLAGS:   (void)submit_mach_read(api, ZF_L3_CAVE_VA + ZF_L3_OFF_DET_FLAGS, 8u); break;
-    case ST_DIAG_CYC_STATS:   (void)submit_mach_read(api, ZF_L3_CAVE_VA + ZF_L3_OFF_CYC_STATS, 8u); break;
-    default: break;
+
+    if (!g_client.pending) {
+        const FxResult sr = submit_stage(api);
+        if (sr == FX_OK) {
+            g_submit_errs = 0u;
+        } else if (sr != FX_BUSY && !g_client.pending) {
+            handle_transport_error(g_stage, sr);
+        }
     }
     return 0;
 }

@@ -77,11 +77,11 @@ find /Volumes/<CARD>/FENESTRA -name '._*' -delete
 | **Shadow Span** | `2000 cnt`、`4000 cnt`（默认）、`8000 cnt`、`12000 cnt`、`19200 full` | 影子 R6 规划器的 XY 行程计数上限（与实时 RX 动态行程取最小值）。 |
 | **Profile** | `Normal`、`Active`、`Boost`、`Auto (Lumix)`（默认） | 选择固定类 Lumix 极点配置或自动模式切换。 |
 | **Cadence** | `Stock (24ms)`（默认）、`8 ms (125Hz)`、`4 ms (250Hz)` | 设置 `H1` μITRON 周期 `D0` 轮询频率（`Stock (24ms)` 与 `Cal RX Passive` 不创建周期定时器）。 |
-| **Status** | 交互式状态行 / 错误重试按钮 | 未启用时显示 `Off stock OK`；启用后显示紧凑遥测 `L<lc> F<2hex> <Z\|-> D:<det\|-> T<t> N<n> K<k> G<g> C<0\|1>`；报错时显示 `ERR s<st> r<res> [HOLD] OK:retry`，按 `OK` 即可刷新或重置重试。 |
+| **Status** | 交互式状态行 / 错误重试按钮 | 未启用时显示 `Off stock OK`；开机自动武装期间显示 `Arming...` / `Wait idle...`；武装后自动刷新紧凑遥测 `L<lc> F<2hex> <Z\|-><V\|P> D:<det\|-> T<t> N<n> K<k> G<g> C<0\|1>`（`V` = 视频运行、`P` = 拍照待机，并周期核验实时魔数）；报错时显示 `ERR s<st> r<res> [HOLD] OK:retry`，按 `OK` 即可刷新或重置重试。 |
 
 ## 工作原理
 
-切换至 `Cal RX Passive` 或 `Full L3.2 Shadow R6` 后，EL0 模块先校验全部 12 处前置原厂指令字及 `0x412D8000` 首字魔数占用状态，随后完整上传 `24,120 B` 独立 AArch64 EL1 载荷（`.hdr` + 零填充 `.state` + `.text` + `.rodata`，`0` 条 FP/SIMD/`x18` 指令），安装 3 处单指令分支钩子（`0x40E829C8`、`0x40E86144`、`0x40E86A84`）并发布魔数。切回 `Off`（或模块 `STOP`）时，`H1` 通过直接 `del_cyc` 回收周期定时器，EL0 确认 `cycid == 0` 且 `cyc_state` 空闲（若失败则锁存报错并保留所有权），再清除并验证魔数、等待有界排空，最后逐字恢复且回读校验全部 3 条原厂指令。
+切换至 `Cal RX Passive` 或 `Full L3.2 Shadow R6` 后，EL0 模块先校验全部 12 处前置原厂指令字及 `0x412D8000` 首字魔数占用状态（热重启残留自身魔数且 3 处钩子均为原厂指令时安全回收），随后完整上传 `24,648 B` 独立 AArch64 EL1 载荷（`.hdr` + 零填充 `.state` + `.text` + `.rodata`，`0` 条 FP/SIMD/`x18` 指令），安装 3 处单指令分支钩子（`0x40E829C8`、`0x40E86144`、`0x40E86A84`）并发布魔数。在拍照模式（`[0x0A03E5C3F8] == 0`）或快速拍照 ↔ 视频拨杆切换期间，`H1` 仅暂停推送 `D0` 而不反复删建定时器，`H2` 暂停 `F1`/`F2` 采集并在回到视频模式后按当前霍尔平滑重播，`H3` 完全直通原厂休眠。切回 `Off`（或模块 `STOP`）时，`H1` 通过直接 `del_cyc` 回收周期定时器，EL0 确认 `cycid == 0` 且 `cyc_state` 空闲（若失败则锁存报错并保留所有权），再清除并验证魔数、等待有界排空，最后逐字恢复且回读校验全部 3 条原厂指令。
 
 钩子地址表、内存布局、共存说明与完整测试数据详见 [docs/architecture-and-benchmarks.zh-CN.md](docs/architecture-and-benchmarks.zh-CN.md)。
 
@@ -132,12 +132,12 @@ python3 tests/verify_unicorn_lumix_vr.py --eg /path/to/zf-c301.eg.bin
 | 验证层级 | 状态 | 覆盖范围与说明 |
 |---|---|---|
 | 静态锚点与前置指令校验 | **通过** | 3/3 钩子指令 + 9 处 RTOS/`BVRSVC` 指令（共 12 字）+ 32 KiB 零填充洞穴均已对照原厂 C 3.01 EG 校验。 |
-| `.wlm` 封装与寄存器审计 | **通过** | `40,108 B`，`relocations = 0`，`entry_abi = 1`，`51` 条 CJK 安全 UI 字符串，`5,486` 条 EL1 + `3,513` 条 EL0 指令，`0` 条 FP/SIMD/`x18`。 |
-| 主机 EL1 单元测试（ASan + UBSan） | **通过** | 7/7 测试套件（含 Boost `144 mm`、非对称行程、零增量计数、回退退避与恢复）+ 20,000 周期模糊测试在 `-Wall -Wextra -Werror` 下全部通过。 |
-| 主机 EL0 生命周期与故障注入 | **通过** | 6/6 消毒测试套件覆盖 `ZLVR.SEL` 持久化与重启自动武装、零菜单行回写覆盖、`OK:retry` 与 `Mode` 错误重置重试（安装 + `HOLD` 卸载）、`0xA5` 冷启动 LPDDR4X 上传及 `STOP`/`FX_BUSY` 恢复。 |
+| `.wlm` 封装与寄存器审计 | **通过** | `42,820 B`，`relocations = 0`，`entry_abi = 1`，`55` 条 CJK 安全 UI 字符串，`5,618` 条 EL1 + `4,048` 条 EL0 指令，`0` 条 FP/SIMD/`x18`。 |
+| 主机 EL1 单元测试（ASan + UBSan） | **通过** | 8/8 测试套件（含冷启动拍照模式、6 次快速视频 ↔ 拍照拨杆切换、瞬态校准 F2 重试、Boost `144 mm`、非对称行程、零增量计数、回退退避与恢复）+ 20,000 周期模糊测试在 `-Wall -Wextra -Werror` 下全部通过。 |
+| 主机 EL0 生命周期与故障注入 | **通过** | 7/7 消毒测试套件覆盖热重启残留自身魔数安全回收、`Arming...`/`Wait idle...` 有界空闲让出与自动重试、`ST_SETTLE` 按键响应、开机 `card.files` 忙重试、经 RW PA 周期核验魔数并实时更新 `ZV`/`-P` 状态行、零菜单行回写覆盖及 `OK:retry`/`HOLD` 卸载。 |
 | 50,000 次因果基准测试 | **通过** | `1.445%`（`24 ms`）、`0.566%`（`8 ms`, `r = 0.9955`）、`0.342%`（`4 ms`, `r = 0.9984`），`0` 越界周期、`0` 瞬时反转、`0` 实时 `D7`。 |
 | 三轴滚转与时钟边界测试 | **通过** | `98,000 / 98,000` 段随机三轴轨迹（`1–25 ms`）零越界、零非零末速度；小数周期抖动时钟漂移 `0 ms`。 |
-| Unicorn ARM64 三钩子仿真 | **通过** | 5/5 二进制用例覆盖未启用直通、严格 `H3` RAM 窗口过滤、`CAL_PASSIVE` 零定时器规则、直接 `del_cyc` 故障注入（`E_CTX`/`E_NOEXS`/`sta_cyc` 回滚）及 `H2` 快速 `D0` + `POSTSERV` + 非 CPU 焦距。 |
+| Unicorn ARM64 三钩子仿真 | **通过** | 6/6 二进制用例覆盖未启用直通、严格 `H3` RAM 窗口过滤、`CAL_PASSIVE` 零定时器规则、直接 `del_cyc` 故障注入（`E_CTX`/`E_NOEXS`/`sta_cyc` 回滚）、`H2` 快速 `D0` + `POSTSERV` + 非 CPU 焦距以及快速拍照 ↔ 视频切换门控（`BVRSVC state=6` 阻断与平滑重播）。 |
 | `zf-qemu` 全系统生命周期测试 | **通过（仅生命周期）** | 已验证默认 `Stock (24ms)`（`cycid = 0`、退避后 `io_fail = 7`）、在线切换 `8 ms`（`cycid = 32`、`cyc_ticks = 693`、`cyc_d0 = 610`、机身状态行 `L5 F06 - D:- T289 N0 K0 G0 C1`）及干净 `Off` 拆卸（`cycid = 0`、`cyc_state = 0`、`magic = 0`、3 处钩子逐字恢复）。注：`zf-qemu` 中无实体 BVR9 防抖微控制器对端，因此模拟环境内 `seq = 0`。 |
 | 尼康 Zf C 3.01 真机实测 | **尚未测试** | 真机运行、实体 BVR9 `D0` 遥测与 `125 Hz`/`250 Hz` 总线负载、各镜头实时霍尔/陀螺标定以及实拍视频防抖画质**尚未在实体相机上验证**。 |
 

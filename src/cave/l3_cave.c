@@ -145,7 +145,8 @@ enum {
     L3_FLG_ELIGIBLE     = (1u << 4),
     L3_FLG_SHADOW_RUN   = (1u << 5),
     L3_FLG_OBS_ONLY     = (1u << 6), /* Always set in L3.2 */
-    L3_FLG_FAST_D0_GYRO = (1u << 7)  /* Live RXslot+0x22/+0x24/+0x3A/+0x3C/+0x52 zero-F1/F2 active */
+    L3_FLG_FAST_D0_GYRO = (1u << 7), /* Live RXslot+0x22/+0x24/+0x3A/+0x3C/+0x52 zero-F1/F2 active */
+    L3_FLG_VIDEO_MODE   = (1u << 8)  /* Live [0x0A03E5C3F8] == 1 (Video mode active; 0 = Photo standby) */
 };
 
 /* Latched fault bits (hdr->fault_mask) */
@@ -347,6 +348,10 @@ typedef struct L3State {
     int64_t  sup_g384_sum[3];
     uint16_t io_backoff_cnt;        /* Remaining D0 ticks before next fallback F1/F2 retry */
     uint16_t io_backoff_lim;        /* Current exponential backoff window (0,1,2,4..64) */
+    uint8_t  video_settled;         /* 1 after >=1 D0 completed in Video mode (cleared on Photo) */
+    uint8_t  last_rx_span_ok;       /* 1 if previous Video D0 had rx_span_x/y > 0 */
+    uint8_t  cal_f2_fail_streak;    /* Consecutive Video F2 cal transport rejects before latching */
+    uint8_t  sw_pad;
 } L3State;
 
 _Static_assert(sizeof(L3CaveHdr) == 320u, "L3CaveHdr must be 320 B");
@@ -570,9 +575,9 @@ typedef int (*l3_bvrsvc_push_fn)(uint32_t cmd, uint32_t len, const void *pkt, ui
  *    state [0x0A03CA0C70] in {2,3,4} and calls leaf ring push 0x40E82D64(cmd, len, pkt, cb) (acquires
  *    only ring mutex 0x0A03CA0430, matching stock 0x40E83430 calls at 0x40E83660/36F4/37F8/385C). */
 static inline int l3_bvrsvc_enqueue(uint32_t cmd, const void *pkt, uint32_t len, uint64_t cb, int from_cb) {
+    const uint32_t bvr_st = *(const volatile uint32_t *)(uintptr_t)ZF_BVRSVC_STATE_VA;
+    if (bvr_st < 2u || bvr_st > 4u) return 0;
     if (from_cb) {
-        const uint32_t bvr_st = *(const volatile uint32_t *)(uintptr_t)ZF_BVRSVC_STATE_VA;
-        if (bvr_st < 2u || bvr_st > 4u) return 0;
         if (*(const volatile uint32_t *)(uintptr_t)ZF_BVRSVC_PUSH_VA != ZF_BVRSVC_PUSH_PREIMAGE) {
             return 0;
         }
@@ -1460,9 +1465,11 @@ void l3_c_on_io_done(uint32_t mapped_cmd, const uint32_t *res) {
     volatile L3CaveHdr *hdr = l3_hdr_rw();
     L3State *st = l3_state_rw();
     if (!hdr || !st) return;
-    if (hdr->magic != L3_MAGIC || hdr->mode == L3_MODE_OFF) {
-        if (st->io_inflight > 0u) st->io_inflight--;
+    /* Discard late completions in OFF / teardown / Photo standby without chaining or cal latch. */
+    if (hdr->magic != L3_MAGIC || hdr->mode == L3_MODE_OFF ||
+        hdr->stop_req != 0u || l3_movie_mode() != 1u) {
         if (st->io_orphan_cnt > 0u) st->io_orphan_cnt--;
+        if (st->io_inflight > 0u) st->io_inflight--;
         l3_reset_io(hdr, st);
         return;
     }
@@ -1494,9 +1501,12 @@ void l3_c_on_io_done(uint32_t mapped_cmd, const uint32_t *res) {
     /* Stock BVRSVC 0x40E81750/0x40E817A8 -> 0x40E80E28 sets res[0]=1 on OK, 0 on error. */
     if (res && res[0] == 0u) {
         if (st->io_stage == L3_IO_CAL_F2_WAIT) {
-            st->cal_f2_tried = 1u;
-            if ((hdr->state_flags & L3_FLG_CAL_VALID) == 0u) {
-                hdr->fault_mask |= L3_FLT_CAL_INVALID;
+            if (st->cal_f2_fail_streak < 255u) st->cal_f2_fail_streak++;
+            if (st->cal_f2_fail_streak >= 3u) {
+                st->cal_f2_tried = 1u;
+                if ((hdr->state_flags & L3_FLG_CAL_VALID) == 0u) {
+                    hdr->fault_mask |= L3_FLT_CAL_INVALID;
+                }
             }
         }
         hdr->io_fail_count++;
@@ -1508,6 +1518,7 @@ void l3_c_on_io_done(uint32_t mapped_cmd, const uint32_t *res) {
         l3_reset_io(hdr, st);
         return;
     }
+    st->cal_f2_fail_streak = 0u;
     st->io_backoff_cnt = 0u;
     st->io_backoff_lim = 0u;
     l3_step_acquisition(hdr, st, hdr->mode, l3_now_us(), 1);
@@ -1696,9 +1707,15 @@ void l3_c_on_bvrsvc_evt(uint32_t flgptn) {
     if (!hdr || !st) return;
 
     const uint32_t mode = hdr->mode;
+    const uint32_t in_video = (l3_movie_mode() == 1u) ? 1u : 0u;
+    if (hdr->magic == L3_MAGIC) {
+        if (in_video) hdr->state_flags |= L3_FLG_VIDEO_MODE;
+        else          hdr->state_flags &= ~L3_FLG_VIDEO_MODE;
+    }
     uint32_t cad = (uint32_t)hdr->cadence_ms;
     if (cad != 0u && cad != 4u && cad != 8u) cad = 0u;
-    /* Effective cadence is 0 unless actively running Shadow R6 with magic valid and no stop_req */
+    /* Timer lifetime stays tied to mode/stop/cadence (NO acre_cyc/del_cyc churn on Photo<->Video
+     * lever flicks); actual timer creation and cmd 17 pushes strictly require settled Video mode! */
     const int want_active = (hdr->magic == L3_MAGIC && hdr->stop_req == 0u &&
                              mode == L3_MODE_SHADOW_R6 && cad != 0u);
 
@@ -1725,8 +1742,8 @@ void l3_c_on_bvrsvc_evt(uint32_t flgptn) {
         return;
     }
 
-    /* Only arm cyclic D0 polling after stock LV has completed >= 1 D0 (validates ECC0 cache). */
-    if (hdr->tick_count == 0u) return;
+    /* Pause cyclic creation & cmd 17 pushes cleanly whenever in Photo mode or mid-switch. */
+    if (!in_video || st->video_settled == 0u || hdr->tick_count == 0u) return;
 
     if (hdr->cycid <= 0 || hdr->cyc_state != L3_CYC_ACTIVE || st->active_cadence_ms != (uint16_t)cad) {
         if (hdr->cycid > 0) {
@@ -1755,11 +1772,14 @@ void l3_c_on_bvrsvc_evt(uint32_t flgptn) {
 }
 
 /* H3 (0x40E86A84): V1 pre-TX f8 sleep filter (bypasses 5/20 ms DataFlash sleep STRICTLY for L3's
- * own RAM-window cmd 5/6 transactions in Shadow R6; leaves calibration F2 0x0A2E and all stock
- * Nikon NV/Flash commands completely untouched). */
+ * own RAM-window cmd 5/6 transactions in active Video Shadow R6; leaves calibration F2 0x0A2E,
+ * Photo mode, teardown, and all stock Nikon NV/Flash commands completely untouched). */
 uint32_t l3_c_filter_v1_sleep(uint32_t f8_ms, uint64_t v1_ctx) {
     volatile L3CaveHdr *hdr = l3_hdr_rw();
-    if (!hdr || hdr->magic != L3_MAGIC || hdr->mode != L3_MODE_SHADOW_R6 || f8_ms == 0u) return f8_ms;
+    if (!hdr || hdr->magic != L3_MAGIC || hdr->stop_req != 0u ||
+        hdr->mode != L3_MODE_SHADOW_R6 || l3_movie_mode() != 1u || f8_ms == 0u) {
+        return f8_ms;
+    }
     if (v1_ctx < L3_DRAM_MIN || v1_ctx + 0x160u > L3_DRAM_MAX) return f8_ms;
     const uint32_t cmd = *(const volatile uint32_t *)(uintptr_t)(v1_ctx + 0x140u);
     if (cmd != BVRSVC_CMD_F2_READ && cmd != BVRSVC_CMD_F1_WRITE) return f8_ms;
@@ -1786,17 +1806,12 @@ void l3_c_on_d0_done(const uint8_t *rxslot) {
     if (!hdr || !st || hdr->magic != L3_MAGIC || !rxslot) return;
 
     const uint64_t now_us = l3_now_us();
+    const uint32_t in_video = (l3_movie_mode() == 1u) ? 1u : 0u;
     hdr->state_flags |= L3_FLG_OBS_ONLY;
+    if (in_video) hdr->state_flags |= L3_FLG_VIDEO_MODE;
+    else          hdr->state_flags &= ~L3_FLG_VIDEO_MODE;
     hdr->ownership_state = 0u; /* Strictly stock physical ownership */
     hdr->tick_count++;
-
-    if (st->last_cb_us != 0u && now_us >= st->last_cb_us) {
-        const uint32_t dt = (uint32_t)(now_us - st->last_cb_us);
-        hdr->cb_dt_us = dt;
-        if (dt < hdr->cb_dt_min_us) hdr->cb_dt_min_us = dt;
-        if (dt > hdr->cb_dt_max_us) hdr->cb_dt_max_us = dt;
-    }
-    st->last_cb_us = now_us;
 
     /* 1. Capture live RXslot Hall, pan, dynamic span (0x122DA), and 8 kHz integrated gyro deltas */
     hdr->status_0e    = rxslot[0x0eu];
@@ -1860,15 +1875,84 @@ void l3_c_on_d0_done(const uint8_t *rxslot) {
         hdr->det_ref_off[0] = 0;
         hdr->det_ref_off[1] = 0;
         hdr->det_ref_off[2] = 0;
+        hdr->cb_dt_us = 0u;
+        st->last_cb_us = 0u;
+        st->cb_us_rem = 0u;
         st->io_stage = L3_IO_IDLE;
         st->io_kick_pending = 0u;
         st->io_backoff_cnt = 0u;
         st->io_backoff_lim = 0u;
         st->shadow_start_tick = 0u;
         st->fast_d0_primed = 0u;
+        st->video_settled = 0u;
+        st->last_rx_span_ok = 0u;
         st->active_mode = mode;
         return;
     }
+
+    /* 1c. Photo / non-Video standby: zero BVRSVC F1/F2 enqueues, zero stale-gyro/cal latches,
+     *     zero dt pollution, and automatic clean Hall reseed when switching back to Video. */
+    if (!in_video) {
+        if ((hdr->state_flags & L3_FLG_CAL_EG_OK) == 0u) {
+            const uint8_t *emdm = l3_emdm_cache();
+            if (emdm && l3_apply_cal_block(hdr, emdm + BVR9_EMDM_CAL_ADDR, L3_CAL_SRC_EG)) {
+                hdr->state_flags |= L3_FLG_CAL_EG_OK;
+            }
+        }
+        hdr->lifecycle = L3_LC_TELEM_INIT;
+        hdr->state_flags &= ~(L3_FLG_SHADOW_RUN | L3_FLG_FAST_D0_GYRO | L3_FLG_MEAS_VALID);
+        hdr->fault_mask &= ~(L3_FLT_STALE_GYRO | L3_FLT_EPOCH_MISMATCH);
+        hdr->det_flags = 0u;
+        hdr->det_pow = 770u;
+        hdr->det_walk_cnt = 0u;
+        hdr->det_tripod_cnt = 0u;
+        hdr->cb_dt_us = 0u;
+        st->last_cb_us = 0u;
+        st->cb_us_rem = 0u;
+        st->shadow_start_tick = 0u;
+        st->fast_d0_primed = 0u;
+        st->video_settled = 0u;
+        st->last_rx_span_ok = 0u;
+        st->frame_pub_tick = hdr->tick_count;
+        st->frame_oldest_tick = hdr->tick_count;
+        return;
+    }
+
+    /* 1d. Video timing & rapid Photo->Video re-entry / >100 ms gap reseed hygiene */
+    const uint8_t cur_span_ok = (rx_span_x > 0 && rx_span_y > 0) ? 1u : 0u;
+    if (st->video_settled == 0u) {
+        st->video_settled     = 1u;
+        st->last_cb_us        = now_us;
+        hdr->cb_dt_us         = 0u;
+        st->cb_us_rem         = 0u;
+        st->shadow_start_tick = hdr->tick_count;
+        st->frame_pub_tick    = hdr->tick_count;
+        st->frame_oldest_tick = hdr->tick_count;
+        hdr->state_flags     &= ~(L3_FLG_SHADOW_RUN | L3_FLG_MEAS_VALID);
+        hdr->fault_mask      &= ~(L3_FLT_STALE_GYRO | L3_FLT_EPOCH_MISMATCH);
+    } else if (st->last_cb_us != 0u && now_us >= st->last_cb_us) {
+        const uint64_t dt64 = now_us - st->last_cb_us;
+        st->last_cb_us = now_us;
+        if (dt64 > 100000ULL) {
+            /* Brief Video->Photo->Video flick or LV pause with no Photo D0: reseed cleanly! */
+            hdr->cb_dt_us = 0u;
+            st->cb_us_rem = 0u;
+            hdr->state_flags &= ~L3_FLG_SHADOW_RUN;
+        } else {
+            const uint32_t dt = (uint32_t)dt64;
+            hdr->cb_dt_us = dt;
+            if (dt < hdr->cb_dt_min_us) hdr->cb_dt_min_us = dt;
+            if (dt > hdr->cb_dt_max_us) hdr->cb_dt_max_us = dt;
+        }
+    } else {
+        st->last_cb_us = now_us;
+        hdr->cb_dt_us = 0u;
+    }
+    if (cur_span_ok && st->last_rx_span_ok == 0u) {
+        hdr->state_flags &= ~L3_FLG_SHADOW_RUN;
+        st->cb_us_rem = 0u;
+    }
+    st->last_rx_span_ok = cur_span_ok;
 
     /* 2. Check live zero-F1/F2 8 kHz integrated RXslot gyro path (requires live span > 0 and
      *    unblanked/unclipped s16 deltas from BVR9 [0x14F04]==1; falls back to F1/F2 otherwise). */

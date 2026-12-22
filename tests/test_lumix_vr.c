@@ -692,6 +692,103 @@ static void test_v041_fixes(void) {
            g_host_hdr.io_fail_count);
 }
 
+static void test_photo_boot_and_rapid_mode_switches(void) {
+    uint8_t rx[152];
+    memset(rx, 0, sizeof(rx));
+    rx[0x10u] = 1u; rx[0x28u] = 1u; rx[0x40u] = 1u;
+
+    /* 1. Cold boot in Photo mode (movie_mode == 0, no EG cal cache yet):
+     *    ZERO F1/F2 enqueues, ZERO cal_f2_tried latch, ZERO STALE_GYRO, standby L1, VIDEO_MODE=0. */
+    reset_env(L3_MODE_SHADOW_R6, 4000u, 0);
+    g_host_hdr.cadence_ms = 8u;
+    g_host_movie_mode = 0u;
+    for (int i = 0; i < 40; i++) {
+        step_tick(rx, 24000ULL);
+        l3_c_on_bvrsvc_evt(2u);
+    }
+    assert(g_host_hdr.f1_count == 0u && g_host_hdr.f2_count == 0u);
+    assert(g_host_hdr.cyc_d0_pushed == 0u && g_host_hdr.cycid == 0);
+    assert(g_host_state.cal_f2_tried == 0u);
+    assert((g_host_hdr.fault_mask & (L3_FLT_STALE_GYRO | L3_FLT_CAL_INVALID)) == 0u);
+    assert((g_host_hdr.state_flags & L3_FLG_VIDEO_MODE) == 0u);
+    assert(g_host_hdr.lifecycle == L3_LC_TELEM_INIT);
+    assert(g_host_hdr.shadow_ticks == 0u);
+    assert(g_host_hdr.cb_dt_us == 0u && g_host_hdr.cb_dt_max_us == 0u);
+
+    /* 2. Switch Photo -> Video with 1 transient F2 cal reject: MUST retry & reach SHADOW_ACTIVE! */
+    g_host_movie_mode = 1u;
+    s_cb_err = 1;
+    step_tick(rx, 24000ULL);
+    assert(g_host_state.cal_f2_tried == 0u); /* 1 transient error must NOT permanently latch! */
+    s_cb_err = 0;
+    for (int i = 0; i < 15; i++) step_tick(rx, 24000ULL);
+    assert(g_host_hdr.lifecycle == L3_LC_SHADOW_ACTIVE);
+    assert((g_host_hdr.state_flags & (L3_FLG_VIDEO_MODE | L3_FLG_CAL_VALID | L3_FLG_SHADOW_RUN)) ==
+           (L3_FLG_VIDEO_MODE | L3_FLG_CAL_VALID | L3_FLG_SHADOW_RUN));
+
+    /* 3. Rapid Video <-> Photo lever flicks with live Hall shift, dropped/late callbacks & >100 ms gap */
+    rx[0x12u] = (uint8_t)(4000 & 0xff); rx[0x13u] = (uint8_t)(4000 >> 8);
+    rx[0x2au] = (uint8_t)(4000 & 0xff); rx[0x2bu] = (uint8_t)(4000 >> 8);
+    for (int flick = 0; flick < 6; flick++) {
+        /* Video active with fast-D0 + cyclic H1 active */
+        g_host_movie_mode = 1u;
+        int16_t hx = (int16_t)(flick * 250 - 500);
+        rx[0x14u] = (uint8_t)(hx & 0xff); rx[0x15u] = (uint8_t)((hx >> 8) & 0xff);
+        rx[0x22u] = 40; rx[0x24u] = 80;
+        for (int k = 0; k < 4; k++) {
+            step_tick(rx, 8000ULL);
+            l3_c_on_bvrsvc_evt(4u);
+        }
+        assert(g_host_hdr.lifecycle == L3_LC_SHADOW_ACTIVE);
+        const int32_t cyc_before = g_host_hdr.cycid;
+        const uint32_t push_before = g_host_hdr.cyc_d0_pushed;
+
+        /* Flick to Photo: cycid preserved (no acre/del churn!), ZERO cmd17 pushes, ZERO F1/F2! */
+        g_host_movie_mode = 0u;
+        const uint32_t f1_before = g_host_hdr.f1_count;
+        const uint32_t f2_before = g_host_hdr.f2_count;
+        int16_t hx_photo = (int16_t)(1200 - flick * 150);
+        rx[0x14u] = (uint8_t)(hx_photo & 0xff); rx[0x15u] = (uint8_t)((hx_photo >> 8) & 0xff);
+        for (int k = 0; k < 5; k++) {
+            step_tick(rx, 24000ULL);
+            l3_c_on_bvrsvc_evt(2u);
+        }
+        assert(g_host_hdr.cycid == cyc_before);
+        assert(g_host_hdr.cyc_d0_pushed == push_before);
+        assert(g_host_hdr.f1_count == f1_before && g_host_hdr.f2_count == f2_before);
+        assert(g_host_hdr.lifecycle == L3_LC_TELEM_INIT);
+        assert((g_host_hdr.fault_mask & L3_FLT_STALE_GYRO) == 0u);
+
+        /* Late orphan F2 callback arriving during Photo mode must drain cleanly with no chaining */
+        uint32_t ok_res[2] = { 1u, 0u };
+        g_host_state.io_inflight = 1u;
+        g_host_state.io_stage = L3_IO_AX0_F2_WAIT;
+        s_vrlock_held = 1;
+        l3_c_on_io_done(ZF_BVRSVC_MAPPED_F1F2, ok_res);
+        s_vrlock_held = 0;
+        assert(g_host_state.io_inflight == 0u && g_host_state.io_stage == L3_IO_IDLE);
+
+        /* Flick back to Video: reseeds cleanly to live Hall hx_photo (direct_seq reset to 8ms=32 ticks, smooth ramp toward 0), zero dt spike! */
+        g_host_movie_mode = 1u;
+        rx[0x22u] = 0; rx[0x24u] = 0;
+        step_tick(rx, 250000ULL); /* 250 ms dwell across switch */
+        assert(g_host_hdr.lifecycle == L3_LC_SHADOW_ACTIVE);
+        assert(g_host_hdr.cb_dt_max_us <= 100000u);
+        assert(g_host_state.direct_seq == 32u); /* Proves full Shadow R6 reset on Video re-entry! */
+        assert(g_host_hdr.shadow_cmd[0] > 0 && g_host_hdr.shadow_cmd[0] < hx_photo);
+        assert(g_host_hdr.r6_turns == 0u);
+    }
+
+    /* 4. Unobserved rapid Video->Photo->Video gap (>100 ms with no Photo D0): reseeds cleanly */
+    rx[0x14u] = (uint8_t)(900 & 0xff); rx[0x15u] = (uint8_t)(900 >> 8);
+    rx[0x22u] = 0; rx[0x24u] = 0;
+    step_tick(rx, 180000ULL);
+    assert(g_host_hdr.cb_dt_us == 0u && g_host_hdr.cb_dt_max_us <= 100000u);
+    assert(g_host_state.direct_seq == 32u);
+    assert(g_host_hdr.shadow_cmd[0] > 0 && g_host_hdr.shadow_cmd[0] < 900);
+    printf("PASS test_photo_boot_and_rapid_mode_switches (6 flicks, 0 Photo F1/F2/cmd17, 0 dt spike, clean Hall reseed)\n");
+}
+
 int main(void) {
     test_passive_mode_zero_f1_zero_d7();
     test_p0_invalid_cal_blocks_shadow();
@@ -700,6 +797,7 @@ int main(void) {
     test_cohesive_lumix_detectors();
     test_epoch_mismatch_and_fuzz();
     test_v041_fixes();
+    test_photo_boot_and_rapid_mode_switches();
     printf("ALL L3.1 HOST TESTS PASSED\n");
     return 0;
 }

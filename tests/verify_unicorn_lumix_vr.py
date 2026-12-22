@@ -420,9 +420,50 @@ def main() -> None:
     ori = hdr[0xD6]
     rec_st = hdr[0xDB]
     eff_f, live_sp, ax_x = struct.unpack_from("<HHh", hdr, 0xEC)
-    assert (flags & 0x80) != 0 and skew_t == 0 and skew_u == 0
+    assert (flags & 0x80) != 0 and (flags & 0x100) != 0 and skew_t == 0 and skew_u == 0
     assert ori == 0 and rec_st == 3 and eff_f == 560 and live_sp == 19200 and ax_x == 1234
     print(f"PASS Unicorn H2 Fast-D0 + POSTSERV + Non-CPU: zero F1/F2, skew=0, ori={ori}(Portrait), rec={rec_st}, focal_q124={eff_f}(35mm), span={live_sp}, accelX={ax_x}")
+
+    # 5. Photo <-> Video rapid switching audit (H1 pause without acre/del churn, H2 standby/reseed, H3 Photo/stop gate, BVRSVC state gate)
+    next_cycid[0] = 15
+    assert run_h1(4) == H1_BIT2_VA  # allocates cycid=15 in settled Video mode
+    assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 15
+    # Flick to Photo mode (MOVIE_VA = 0)
+    mu.mem_write(MOVIE_VA, struct.pack("<I", 0))
+    mu.mem_write(RXSLOT_VA + 0x12, struct.pack("<h", 0))
+    mu.mem_write(RXSLOT_VA + 0x2A, struct.pack("<h", 0))
+    enq_p, push_p, cyc_p_len = len(enq_log), len(push_log), len(cyc_log)
+    time.sleep(0.012)
+    run_h2()
+    assert run_h1(2) == H1_RET_VA
+    assert run_h3(20, 5, io_cb, 0x3000, 4) == 20  # H3 must NOT bypass in Photo!
+    assert len(enq_log) == enq_p and len(push_log) == push_p and len(cyc_log) == cyc_p_len
+    assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 15  # kept alive, no churn
+    hdr = bytes(mu.mem_read(CAVE_RW_PA, 256))
+    fl_p, flt_p, lc_p = struct.unpack_from("<III", hdr, 0x18)
+    assert (fl_p & 0x100) == 0 and lc_p == 1 and (flt_p & 2) == 0  # Photo standby L1, no STALE_GYRO
+    # Flick back to Video mode with BVRSVC mid-transition state=6 -> zero F1/F2 enqueues!
+    mu.mem_write(MOVIE_VA, struct.pack("<I", 1))
+    mu.mem_write(BVRSVC_STATE_VA, struct.pack("<I", 6))
+    run_h2()
+    assert len(enq_log) == enq_p, "BVRSVC state=6 mid-switch must block F1/F2 enqueues!"
+    # BVRSVC settles to state=2 + live fast-D0 returns -> clean Video recovery!
+    mu.mem_write(BVRSVC_STATE_VA, struct.pack("<I", 2))
+    mu.mem_write(RXSLOT_VA + 0x12, struct.pack("<h", 19200))
+    mu.mem_write(RXSLOT_VA + 0x2A, struct.pack("<h", 19200))
+    mu.mem_write(RXSLOT_VA + 0x14, struct.pack("<h", 640))  # live Hall X=640
+    mu.mem_write(RXSLOT_VA + 0x22, struct.pack("<hh", 0, 0))
+    run_h2()
+    hdr = bytes(mu.mem_read(CAVE_RW_PA, 256))
+    fl_v, flt_v, lc_v = struct.unpack_from("<III", hdr, 0x18)
+    sh_x = struct.unpack_from("<h", hdr, 0xA2)[0]
+    assert (fl_v & 0x100) != 0 and lc_v == 4 and flt_v == 0 and 0 < sh_x < 640
+    # H3 must NOT bypass when stop_req == 1 even in Video mode!
+    mu.mem_write(CAVE_RW_PA + 0xD8, struct.pack("<HBB", 0, 1, 0))
+    assert run_h3(20, 5, io_cb, 0x3000, 4) == 20
+    assert run_h1(2) == H1_RET_VA
+    assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 0
+    print(f"PASS Unicorn Photo<->Video switch audit: Photo L1(0 F1/F2/cmd17, H3=20, cycid=15 kept), state=6 gated, Video reseed sh_x={sh_x}, stop_req H3=20+del(15)")
     print("ALL L3.2 3-HOOK UNICORN BINARY CHECKS PASSED")
 
 
