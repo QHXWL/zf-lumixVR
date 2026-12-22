@@ -73,6 +73,13 @@
 - **拍照 ↔ 视频快速切换与重启健壮性（`v0.4.4`）**：`H1` 在拍照模式（`[0x0A03E5C3F8] == 0`）或切换瞬间暂停 `D0` 推送且不反复删建定时器；`H2` 进入待机态（`L1`，零 `F1`/`F2` SIO7 请求、不锁存过期陀螺或校准失败、仅排空晚到回调、`BVRSVC` 状态 `2..4` 门控公开入队），并在切回视频或跨越 `> 100 ms` 间隔时按当前霍尔平滑重播；`H3` 仅在 `stop_req == 0 && movie_mode == 1` 时旁路休眠。重启时 EL0 在完成武装前显示 `Arming...`/`Wait idle...`（不再误显 `Off stock OK`），忙等待有界让回 `ST_POLL` 并自动重试，稳定期不丢弃按键事件，支持开机 `card.files` 重试与传输错误安全处理，并经 RW PA 周期核验魔数且仅在变化时刷新 `ZV`/`-P` 状态行。
 - **Unicorn ARM64 与 `zf-qemu` 全系统生命周期**：6 组 Unicorn 二进制用例（含直接 `del_cyc` 的 `E_CTX`/`E_NOEXS`/`sta_cyc` 回滚故障注入、严格 `H3` 校准隔离以及快速拍照 ↔ 视频切换门控）及 `zf-qemu` 完整武装/运行/卸载流程全部通过（默认 `Stock 24 ms` 下 `cycid = 0`、`io_fail = 7`；在线切至 `8 ms` 后 `cycid = 32`、`cyc_state = 1`、`cyc_ticks = 693`、`cyc_d0 = 610`、机身无截断实时状态行 `L5 F06 - D:- T289 N0 K0 G0 C1`；切回 `Off` 后清理至 `cycid = 0`、`cyc_state = 0`、`magic = 0` 并逐字恢复全部 3 处钩子）。因 `zf-qemu` 无实体 BVR9 微控制器对端，模拟中 `seq` 保持为 `0`。
 
-### 3.4 待验证的真机未知项
+### 3.4 扩展对比图表（基于 `v0.4.4` 逐字控制器）
+
+- [闭环频率响应（`0.05–10 Hz`，相对 Lumix 原厂 `0.12 dB` MAE）](images/frequency-response.png)
+- [焦距极点自适应（`14–240 mm`）与二维耦合八边形行程包络（`135 mm` Boost）](images/focal-cutoff-and-taper.png)
+- [Auto (Lumix) 12 秒六阶段时间轴与拍照 ↔ 视频切换](images/auto-mode-timeline.png)
+- [全部 25 种运动工况对比 Lumix 原厂参考基线（`0.05–1.47%` 对比原厂 Sport `2.4–37.7%`）](images/family-25-comparison.png)
+
+### 3.5 待验证的真机未知项
 
 上述数据全部基于主机仿真、Unicorn ARM64 模拟与 `zf-qemu` 全系统模拟。实体 BVR9 `D0` 遥测有效性、`125 Hz`/`250 Hz` 下的实体相机总线负载、不同镜头的真实霍尔/陀螺标定以及实拍光学防抖效果仍需在尼康 Zf C 3.01 真机上验证。

@@ -1,6 +1,6 @@
 <p align="right"><b>English</b> | <a href="README.zh-CN.md">简体中文</a></p>
 
-# zf-lumixVR (`v0.4.3` — L3.2 Multi-Hook `zf-lumix-vr.wlm`)
+# zf-lumixVR (`v0.4.4` — L3.2 Multi-Hook `zf-lumix-vr.wlm`)
 
 Multi-hook, **observation-only** video IBIS telemetry and Lumix-inspired Shadow R6 stabilization module for the **Nikon Zf (firmware C 3.01)** running [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra).
 
@@ -8,14 +8,14 @@ Multi-hook, **observation-only** video IBIS telemetry and Lumix-inspired Shadow 
 > Firmware modules run with full system privileges and patch live firmware code in memory. Bugs or unexpected firmware states can freeze or crash the camera, corrupt a memory card, or require removing the battery to recover. Read the [Disclaimer](#disclaimer) before using this module.
 
 > [!NOTE]
-> **Strictly observation-only (`0` live actuator writes) in `v0.4.3` (`zf-lumix-vr.wlm`):** `v0.4.3` runs the 3-stage Lumix-inspired supervisory controller and Nikon-envelope R6 shadow planner purely in parallel with the stock IBIS telemetry stream. It **never** sends live actuator positioning commands (`D7`), so physical sensor stabilization remains 100% stock Nikon behavior. Earlier `v0.1.0–v0.3.0` releases (`D2 0x0F` gain-envelope series) remain available in [Releases](../../releases).
+> **Strictly observation-only (`0` live actuator writes) in `v0.4.4` (`zf-lumix-vr.wlm`):** `v0.4.4` runs the 3-stage Lumix-inspired supervisory controller and Nikon-envelope R6 shadow planner purely in parallel with the stock IBIS telemetry stream. It **never** sends live actuator positioning commands (`D7`), so physical sensor stabilization remains 100% stock Nikon behavior. Earlier `v0.1.0–v0.3.0` releases (`D2 0x0F` gain-envelope series) remain available in [Releases](../../releases).
 
 ## Features
 
 - **Configurable Multi-Hook Telemetry (`H1` + `H2` + `H3`)**: Starts in **`Stock (24ms)`** cadence by default (zero extra cyclic timer bus load) and optionally enables a μITRON cyclic timer (`8 ms / 125 Hz` or `4 ms / 250 Hz` on an unused `BVRSVC` event flag bit) in `Full L3.2 Shadow R6` to sample 8 kHz integrated gyroscope deltas, asymmetric live dynamic travel spans, Hall sensor coordinates, accelerometer/orientation state, recording state, and unified CPU + Non-CPU lens focal length directly from the stock `D0` receive slot.
 - **Lumix-Inspired Shadow R6 Controller**: Clean-room 3-stage video IBIS supervisory model implementing Normal IS, Active IS, Boost IS (including the exact `140–240 mm` telephoto taper), and **Auto (Lumix)** automatic detection (walking gait, tripod & thermal bias tracking, intentional pan / fast-pan release, portrait/landscape orientation handling, and `<= 80 mm` focal-length gating).
-- **Nikon Mechanical Envelope Guard**: Enforces the Nikon Zf coupled octagonal XY travel envelope with live asymmetric `(span_x, span_y)` support (`|X| <= Lx`, `|Y| <= Ly`, `|X| + |Y| <= 1.414 L`), translation-dependent roll limit, and 3-actuator coordinate clamp with smooth trajectory recovery and zero immediate reversals.
-- **Persistent Settings, Error Reset/Retry & Verified Teardown**: Persists `Mode`, `Shadow Span`, `Profile`, and `Cadence` in `/FENESTRA/ZLVR.SEL` (`zf-lumix-vr m=<0..2> s=<0..4> p=<0..3> c=<0..2>`), restoring them on boot and auto-arming if saved non-Off. Before arming, verifies all 12 stock preimage words and checks cave word 0 against live/peer magic words before overwriting all `24,120 B` of the cave. On any error, press **`OK`** on **`Status`** (or switch `Mode`) to reset and retry cleanly — including retrying verified teardown if a `HOLD` restore error occurs. On `Off` or module `STOP`, retires the cyclic timer via direct `del_cyc`, waits for bounded quiescence, clears and readback-verifies cave magic, and restores all three stock instruction words verbatim.
+- **Nikon Mechanical Envelope Guard & Rapid Photo ↔ Video Resilience**: Enforces the Nikon Zf coupled octagonal XY travel envelope with live asymmetric `(span_x, span_y)` support (`|X| <= Lx`, `|Y| <= Ly`, `|X| + |Y| <= 1.414 L`), translation-dependent roll limit, and 3-actuator coordinate clamp with smooth trajectory recovery and zero immediate reversals. During Photo mode or rapid Photo ↔ Video lever flicks, `H1`/`H2`/`H3` pause cleanly (zero `F1`/`F2`/`D0` bus churn) and smoothly reseed Shadow R6 on Video re-entry.
+- **Persistent Settings, Reboot Auto-Arm, Error Reset/Retry & Verified Teardown**: Persists `Mode`, `Shadow Span`, `Profile`, and `Cadence` in `/FENESTRA/ZLVR.SEL` (`zf-lumix-vr m=<0..2> s=<0..4> p=<0..3> c=<0..2>`), showing `Arming...` / `Wait idle...` during boot auto-arm, yielding bounded busy-idle polls back to `ST_POLL` with automatic retry, and verifying live cave magic periodically via RW PA. Before arming, verifies all 12 stock preimage words and checks cave word 0 against foreign module magic words before overwriting all `24,648 B` of the cave. On any error, press **`OK`** on **`Status`** (or switch `Mode`) to reset and retry cleanly — including retrying verified teardown if a `HOLD` restore error occurs. On `Off` or module `STOP`, retires the cyclic timer via direct `del_cyc`, waits for bounded quiescence, clears and readback-verifies cave magic, and restores all three stock instruction words verbatim.
 
 ## How Close Is It to Lumix Video Stabilization?
 
@@ -34,6 +34,30 @@ The three corpus waveforms below overlay the firmware-backed **Lumix Reference**
 ### Per-Mode Correlation to Lumix Reference & Host Safety Invariants
 
 ![Per-Mode Similarity to Lumix Reference and Host Safety Verification](docs/images/mode-and-safety.png)
+
+### Closed-Loop Frequency Response (`0.05–10 Hz`, `50 mm`)
+
+Small-signal sinusoidal sweeps through verbatim `src/cave/l3_cave.c` (`v0.4.4`) + the 125 µs causal receiver match the 3-stage **Lumix Stock Reference** magnitude response within **`0.11–0.12 dB` MAE** across `0.1–10 Hz` in Normal (`0.458 Hz`), Active (`0.229 / 0.381 Hz`), and Boost (`0.019 / 0.381 Hz`) — compared to **`2.38–3.04 dB`** for Stock Nikon Zf Sport (`1.40 Hz`):
+
+![Stabilization Frequency Response: Lumix Stock vs. zf-lumix-vr v0.4.4 vs. Stock Nikon Zf](docs/images/frequency-response.png)
+
+### Focal-Length Pole Adaptation (`14–240 mm`) & Coupled Octagonal Envelope
+
+Bit-exact stage-1 resting cutoff parity across `14–240 mm` (including Active's `14–50 mm` wide-angle ramp and Boost's `140–240 mm` telephoto taper) alongside a `135 mm` Boost 2D diagonal whip showing `1:1` Lumix tracking inside the envelope and clean `45°` bevel protection (`|X| + |Y| <= 27,154`, `0` outside ticks):
+
+![Focal-Length Pole Adaptation and 2D Coupled Octagonal Envelope](docs/images/focal-cutoff-and-taper.png)
+
+### Auto (Lumix) 12-Second Multi-Phase Timeline & Photo ↔ Video Switch
+
+Continuous 6-phase execution through `v0.4.4` `Auto (Lumix)` (Tripod Lock → Handheld → `2 Hz` Walking → Pan Release & Stop → Photo `L1` Standby → Video Hall Reseed) showing both sensor trajectory and live supervisory multiplier `I` overlaid on the **Lumix Stock Auto Reference**:
+
+![Auto Lumix Multi-Phase Timeline and Photo-Video Switch](docs/images/auto-mode-timeline.png)
+
+### All 25 Motion Families vs. Lumix Stock Reference
+
+Across every single one of the 25 benchmark motion families (`200` cases/family, `14–200 mm`), `L3.2` collapses tracking error from `2.4–37.7%` (Stock Sport) to `0.05–1.47%` (up to **`92×` closer** to Lumix Reference on Slow Pan and **`88×` closer** on Creep):
+
+![All 25 Real-World Motion Families: Error vs. Lumix Stock Reference](docs/images/family-25-comparison.png)
 
 | Pipeline (100% Causal 125 µs Receiver, `19,200` Full Span) | All Mean % | Normal % | Active % | Boost % | Pearson `r` | `14 mm` | `24 mm` | `50 mm` | `135 mm` | `200 mm` | Outside Ticks | Reversals | Live `D7` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

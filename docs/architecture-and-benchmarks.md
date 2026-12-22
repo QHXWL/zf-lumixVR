@@ -73,6 +73,13 @@ Steady-state `F1`/`F2` RAM reads = `0`, live `D7` actuation attempts = `0` acros
 - **Photo ↔ Video rapid-switch & reboot resilience (`v0.4.4`)**: `H1` pauses cyclic `D0` pushes in Photo mode (`[0x0A03E5C3F8] == 0`) or mid-switch without `acre_cyc`/`del_cyc` churn; `H2` enters standby (`L1`, zero `F1`/`F2` SIO7 traffic, zero stale-gyro/cal latches, drain-only late callbacks, `BVRSVC` state `2..4` gate on public enqueue) and cleanly reseeds Shadow R6 from live Hall upon Video re-entry or `> 100 ms` gaps; `H3` bypasses sleeps strictly when `stop_req == 0 && movie_mode == 1`. On reboot, EL0 shows `Arming...`/`Wait idle...` instead of `Off stock OK`, yields bounded busy-idle polls back to `ST_POLL` with automatic retry, honors UI events during settle, retries early-boot `card.files` opens, handles `fx_sdk_take`/submit transport errors without wedging, and periodically refreshes live `ZV`/`-P` status while verifying cave magic via RW PA.
 - **Unicorn ARM64 & `zf-qemu` full-system lifecycle**: All 6 Unicorn binary suites (including direct `del_cyc` fault injection `E_CTX`/`E_NOEXS`/`sta_cyc` rollback, strict `H3` calibration isolation, and rapid Photo ↔ Video switch gating) and `zf-qemu` full-system testing passed (`Stock 24 ms` default `cycid = 0`, `io_fail = 7`; live `8 ms` switch `cycid = 32`, `cyc_state = 1`, `cyc_ticks = 693`, `cyc_d0 = 610`, non-truncated UI status `L5 F06 - D:- T289 N0 K0 G0 C1`; clean `Off` teardown to `cycid = 0`, `cyc_state = 0`, `magic = 0`, verbatim 3-hook restore). Because the BVR9 MCU peer is absent in `zf-qemu`, `seq` remains `0` in emulation.
 
-### 3.4 Remaining Hardware Unknowns
+### 3.4 Extended Comparison Visuals (`v0.4.4` Verbatim Controller)
+
+- [Frequency Response (`0.05–10 Hz`, `0.12 dB` MAE vs. Lumix Stock)](images/frequency-response.png)
+- [Focal-Length Pole Adaptation (`14–240 mm`) & 2D Coupled Octagon (`135 mm` Boost)](images/focal-cutoff-and-taper.png)
+- [Auto (Lumix) 12-Second 6-Phase Timeline & Photo ↔ Video Switch](images/auto-mode-timeline.png)
+- [All 25 Motion Families vs. Lumix Reference (`0.05–1.47%` vs. `2.4–37.7%` Stock Sport)](images/family-25-comparison.png)
+
+### 3.5 Remaining Hardware Unknowns
 
 All metrics above come from host simulation, Unicorn ARM64 emulation, and `zf-qemu` full-system emulation. Real Nikon Zf C 3.01 hardware testing is still required to confirm live BVR9 `D0` telemetry validity, real-world bus load at `125 Hz`/`250 Hz`, physical Hall/gyro scaling across lenses, and optical video stabilization performance.
