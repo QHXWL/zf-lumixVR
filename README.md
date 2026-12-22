@@ -59,6 +59,24 @@ Across every single one of the 25 benchmark motion families (`200` cases/family,
 
 ![All 25 Real-World Motion Families: Error vs. Lumix Stock Reference](docs/images/family-25-comparison.png)
 
+### 3-Axis Roll Stabilization & Portrait (`90°`) Orientation Adaptation
+
+Under coupled XY motion and Dutch banking (`50 mm` Boost), `zf-lumix-vr` tracks Lumix's `95 mHz` Roll response within **`0.20%` RMS** versus **`5.51%`** for Stock Nikon Zf Roll (`27.5×` closer, respecting Nikon's dynamic Roll bound `<= 11,059 cnt`), while `POSTSERV` gravity orientation automatically swaps the `960‰` walking vertical pan floor from Y to X in portrait (`90° CCW`) shooting:
+
+![3-Axis Roll Stabilization and Portrait Orientation Adaptation](docs/images/roll-and-portrait.png)
+
+### Extreme Dynamic Cases: Whip-Pan, Telephoto Reversals & Tremor-on-Pan
+
+Full `0.0–3.0 s` trajectories across `50 mm` Whip-Pan + Abrupt Stop (`0.22%` vs. `6.17%` Sport — **`28×` closer**), `135 mm` Telephoto Double Reversal S-Turn (`0.93%` vs. `13.1%` Sport — **`14×` closer**, `0` boundary reversals), and `24 mm` `2.6 Hz` Handheld Tremor on Slow Pan (`0.11%` vs. `3.82%` Sport — **`35×` closer**):
+
+![Extreme Dynamic Cases: Whip-Pan, Telephoto Reversals, and Tremor-on-Pan](docs/images/whip-and-reversal.png)
+
+### Polling Cadence Scaling (`24 ms` / `8 ms` / `4 ms`) & Cold-Start / Thermal Bias Parity
+
+Direct comparison of all three menu cadences on a fast shake + pan transient (`Stock 24 ms` `1.45%` → `8 ms` `0.49%` → `4 ms` `0.22%` vs. Stock Sport `5.21%`) alongside `Auto (Lumix)`'s exact `1.84 s` `PowOn` soft-start ramp (`770 → 1000‰`, `0 ms` error) and adaptive `+450 LSB` stationary thermal gyro drift lock (`+439 LSB`, `97.6%`):
+
+![Polling Cadence Scaling and Cold-Start / Thermal Bias Parity](docs/images/cadence-and-span-tradeoff.png)
+
 | Pipeline (100% Causal 125 µs Receiver, `19,200` Full Span) | All Mean % | Normal % | Active % | Boost % | Pearson `r` | `14 mm` | `24 mm` | `50 mm` | `135 mm` | `200 mm` | Outside Ticks | Reversals | Live `D7` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Lumix Reference (firmware-backed baseline)** | **0.000** | **0.000** | **0.000** | **0.000** | **1.0000** | **0.000** | **0.000** | **0.000** | **0.000** | **0.000** | — | — | — |

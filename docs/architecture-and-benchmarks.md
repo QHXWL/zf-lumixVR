@@ -79,6 +79,9 @@ Steady-state `F1`/`F2` RAM reads = `0`, live `D7` actuation attempts = `0` acros
 - [Focal-Length Pole Adaptation (`14–240 mm`) & 2D Coupled Octagon (`135 mm` Boost)](images/focal-cutoff-and-taper.png)
 - [Auto (Lumix) 12-Second 6-Phase Timeline & Photo ↔ Video Switch](images/auto-mode-timeline.png)
 - [All 25 Motion Families vs. Lumix Reference (`0.05–1.47%` vs. `2.4–37.7%` Stock Sport)](images/family-25-comparison.png)
+- [3-Axis Roll Stabilization (`0.20%` vs. `5.51%` Sport) & Portrait (`90°`) Walking Floor Swap](images/roll-and-portrait.png)
+- [Extreme Dynamic Cases: `50 mm` Whip-Stop, `135 mm` S-Reversal & `24 mm` Tremor-on-Pan (`14×–35×` closer)](images/whip-and-reversal.png)
+- [Polling Cadence Scaling (`24 ms` / `8 ms` / `4 ms`) & Cold-Start `PowOn` / Thermal Bias Parity](images/cadence-and-span-tradeoff.png)
 
 ### 3.5 Remaining Hardware Unknowns
 

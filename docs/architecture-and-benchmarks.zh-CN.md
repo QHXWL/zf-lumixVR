@@ -79,6 +79,9 @@
 - [焦距极点自适应（`14–240 mm`）与二维耦合八边形行程包络（`135 mm` Boost）](images/focal-cutoff-and-taper.png)
 - [Auto (Lumix) 12 秒六阶段时间轴与拍照 ↔ 视频切换](images/auto-mode-timeline.png)
 - [全部 25 种运动工况对比 Lumix 原厂参考基线（`0.05–1.47%` 对比原厂 Sport `2.4–37.7%`）](images/family-25-comparison.png)
+- [三轴滚转防抖（`0.20%` 对比原厂 Sport `5.51%`）与竖拍（`90°`）步行摇摄下限自动切换](images/roll-and-portrait.png)
+- [极限动态场景：`50 mm` 甩镜急停、`135 mm` 连续反向与 `24 mm` 慢摇叠手抖（缩小 `14×–35×`）](images/whip-and-reversal.png)
+- [轮询周期对比（`24 ms` / `8 ms` / `4 ms`）与 `1.84 s` `PowOn` 软启动 / `+450 LSB` 温漂偏置锁定](images/cadence-and-span-tradeoff.png)
 
 ### 3.5 待验证的真机未知项
 
