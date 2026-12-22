@@ -158,6 +158,11 @@ def main() -> None:
                 syms[name] = int(addr, 16)
 
         text_va = syms["l3_rx_done_stub"]
+        state_off = text_va - CAVE_VA
+        if struct.unpack_from("<I", payload, 0)[0] != 0:
+            raise RuntimeError("Payload header word 0 (magic) must start as 0")
+        if any(payload[0x140:state_off]):
+            raise RuntimeError(f".state slice [0x140:{state_off:#x}) is not zero-filled PROGBITS")
         n_insns = audit_no_fp_simd_or_x18(text_bytes, text_va)
 
     pad = (-len(payload)) & 7

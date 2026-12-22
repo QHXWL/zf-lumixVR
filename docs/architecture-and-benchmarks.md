@@ -2,11 +2,11 @@
 
 # Architecture & Benchmark Verification
 
-Technical overview and verified simulation/emulation data for **`zf-lumix-vr` v0.4.1 (L3.2 Multi-Hook)** on **Nikon Zf C 3.01** (`zf-c301`).
+Technical overview and verified simulation/emulation data for **`zf-lumix-vr` v0.4.2 (L3.2 Multi-Hook)** on **Nikon Zf C 3.01** (`zf-c301`).
 
 ## 1. Hook Sites & Memory Map
 
-`zf-lumix-vr` (`v0.4.1`) occupies the 32 KiB stock-zeroed DRAM RX cave **`0x412D8000–0x412DFFFF`** (`8` pages; `24,120 B` payload, `5,486` EL1 + `2,444` EL0 AArch64 instructions, `0` FP/SIMD/`x18` instructions, `320 B` header) and installs three single-instruction branch hooks in `BVRSVC`:
+`zf-lumix-vr` (`v0.4.2`) occupies the 32 KiB stock-zeroed DRAM RX cave **`0x412D8000–0x412DFFFF`** (`8` pages; `24,120 B` payload, `5,486` EL1 + `2,417` EL0 AArch64 instructions, `0` FP/SIMD/`x18` instructions, `320 B` header) and installs three single-instruction branch hooks in `BVRSVC`:
 
 | Hook | VA | Stock Preimage | Role | Lock State |
 |---|---:|---:|---|---|
@@ -14,7 +14,7 @@ Technical overview and verified simulation/emulation data for **`zf-lumix-vr` v0
 | **H2** | `0x40E86144` | `0x97FFEB07` (`bl 0x40E80D60`) | `D0 00` RX completion hook consuming 8 kHz integrated gyro deltas (`RXslot+0x22/+0x24/+0x3A/+0x3C/+0x52`), asymmetric dynamic span (`+0x12/+0x2A`), Hall (`+0x14/+0x2C/+0x44`), `POSTSERV` accelerometer/orientation, recording state, and CPU + Non-CPU focal length. | Unlocked (SIO7 completion task) |
 | **H3** | `0x40E86A84` | `0x97FFFD8B` (`bl 0x40E860B0`) | `V1` `f8` sleep filter (`5/20 ms -> 0 ms`) restricted strictly to `Full L3.2 Shadow R6`, exact `l3_c_on_io_done` callback, and L3's fallback RAM windows (`0x3000` 4 B / `0x10F4` 5 B); stock sleeps and calibration `F2` (`0x0A2E`) pass through untouched. | Unlocked |
 
-Before arming, EL0 verifies all **12** stock preimage words — the 3 hook VAs plus 9 RTOS/`BVRSVC` helper & displaced targets (`0x40E82F4C`, `0x40E82D64`, `0x40177EEC`, `0x401782F8`, `0x40178618`, `0x40178150`, `0x40C002A0`, `0x40E80D60`, `0x40E860B0`) — and scans all 32,768 cave bytes for zeroes before uploading.
+Before arming, EL0 verifies all **12** stock preimage words — the 3 hook VAs plus 9 RTOS/`BVRSVC` helper & displaced targets (`0x40E82F4C`, `0x40E82D64`, `0x40177EEC`, `0x401782F8`, `0x40178618`, `0x40178150`, `0x40C002A0`, `0x40E80D60`, `0x40E860B0`) — and checks cave word 0 (`0x412D8000`) against live/peer magic words (`0x5A4C5233`, `0x5A4C434C`, `0x5A465648`) before uploading the full `24,120 B` payload (`.hdr` + zeroed `PROGBITS` `.state` + `.text` + `.rodata`). Stock Window-3 boot DMA copies through `0x412667A4` without zeroing DRAM past `0x412667A4`, so real cold-boot LPDDR4X bytes in `0x412D8000–0x412DFFFF` are safely overwritten by upload (the offline 32 KiB zero-cave assertion remains in `tools/generate_payload.py`).
 
 ### Lock-Free Context Inputs (`H2`)
 

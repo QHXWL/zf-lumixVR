@@ -1,6 +1,6 @@
 <p align="right"><b>English</b> | <a href="README.zh-CN.md">简体中文</a></p>
 
-# zf-lumixVR (`v0.4.1` — L3.2 Multi-Hook `zf-lumix-vr.wlm`)
+# zf-lumixVR (`v0.4.2` — L3.2 Multi-Hook `zf-lumix-vr.wlm`)
 
 Multi-hook, **observation-only** video IBIS telemetry and Lumix-inspired Shadow R6 stabilization module for the **Nikon Zf (firmware C 3.01)** running [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra).
 
@@ -8,14 +8,14 @@ Multi-hook, **observation-only** video IBIS telemetry and Lumix-inspired Shadow 
 > Firmware modules run with full system privileges and patch live firmware code in memory. Bugs or unexpected firmware states can freeze or crash the camera, corrupt a memory card, or require removing the battery to recover. Read the [Disclaimer](#disclaimer) before using this module.
 
 > [!NOTE]
-> **Strictly observation-only (`0` live actuator writes) in `v0.4.1` (`zf-lumix-vr.wlm`):** `v0.4.1` runs the 3-stage Lumix-inspired supervisory controller and Nikon-envelope R6 shadow planner purely in parallel with the stock IBIS telemetry stream. It **never** sends live actuator positioning commands (`D7`), so physical sensor stabilization remains 100% stock Nikon behavior. Earlier `v0.1.0–v0.3.0` releases (`D2 0x0F` gain-envelope series) remain available in [Releases](../../releases).
+> **Strictly observation-only (`0` live actuator writes) in `v0.4.2` (`zf-lumix-vr.wlm`):** `v0.4.2` runs the 3-stage Lumix-inspired supervisory controller and Nikon-envelope R6 shadow planner purely in parallel with the stock IBIS telemetry stream. It **never** sends live actuator positioning commands (`D7`), so physical sensor stabilization remains 100% stock Nikon behavior. Earlier `v0.1.0–v0.3.0` releases (`D2 0x0F` gain-envelope series) remain available in [Releases](../../releases).
 
 ## Features
 
 - **Configurable Multi-Hook Telemetry (`H1` + `H2` + `H3`)**: Starts in **`Stock (24ms)`** cadence by default (zero extra cyclic timer bus load) and optionally enables a μITRON cyclic timer (`8 ms / 125 Hz` or `4 ms / 250 Hz` on an unused `BVRSVC` event flag bit) in `Full L3.2 Shadow R6` to sample 8 kHz integrated gyroscope deltas, asymmetric live dynamic travel spans, Hall sensor coordinates, accelerometer/orientation state, recording state, and unified CPU + Non-CPU lens focal length directly from the stock `D0` receive slot.
 - **Lumix-Inspired Shadow R6 Controller**: Clean-room 3-stage video IBIS supervisory model implementing Normal IS, Active IS, Boost IS (including the exact `140–240 mm` telephoto taper), and **Auto (Lumix)** automatic detection (walking gait, tripod & thermal bias tracking, intentional pan / fast-pan release, portrait/landscape orientation handling, and `<= 80 mm` focal-length gating).
 - **Nikon Mechanical Envelope Guard**: Enforces the Nikon Zf coupled octagonal XY travel envelope with live asymmetric `(span_x, span_y)` support (`|X| <= Lx`, `|Y| <= Ly`, `|X| + |Y| <= 1.414 L`), translation-dependent roll limit, and 3-actuator coordinate clamp with smooth trajectory recovery and zero immediate reversals.
-- **Fail-Closed Lifecycle, Runtime Preflight & Verified Teardown**: Boots in `Off` (zero EL1 hooks installed) on every camera power cycle. Before arming, verifies all 12 stock preimage words (3 hook sites + 9 RTOS/`BVRSVC` targets) and scans the full 32 KiB RX cave for zero bytes. On `Off` or module `STOP`, retires the cyclic timer via direct `del_cyc` with explicit failure latching, waits for bounded quiescence, clears and readback-verifies cave magic, and restores and readback-verifies all three stock instruction words verbatim.
+- **Fail-Closed Lifecycle, Runtime Preflight & Verified Teardown**: Boots in `Off` (zero EL1 hooks installed) on every camera power cycle. Before arming, verifies all 12 stock preimage words (3 hook sites + 9 RTOS/`BVRSVC` targets) and checks cave word 0 against live/peer magic words before overwriting all `24,120 B` of the cave (including zeroed `.state` `PROGBITS`; real cold-boot Window-3 LPDDR4X past `0x412667A4` is not boot-zeroed). On `Off` or module `STOP`, retires the cyclic timer via direct `del_cyc` with explicit failure latching, waits for bounded quiescence, clears and readback-verifies cave magic, and restores and readback-verifies all three stock instruction words verbatim.
 
 ## How Close Is It to Lumix Video Stabilization?
 
@@ -81,7 +81,7 @@ Open the Fenestra menu on the camera and select **`Lumix Video VR`** (`Multi-hoo
 
 ## How It Works
 
-When armed in `Cal RX Passive` or `Full L3.2 Shadow R6`, the EL0 module verifies all 12 stock preflight instruction words and scans the entire 32 KiB RX cave (`0x412D8000–0x412DFFFF`) for zeroes, uploads the freestanding AArch64 EL1 payload (`0` FP/SIMD/`x18` instructions), installs three single-instruction branch hooks (`0x40E829C8`, `0x40E86144`, `0x40E86A84`), and publishes the cave magic word. When switched back to `Off` (or on module `STOP`), `H1` retires any active cyclic timer via direct `del_cyc`, EL0 confirms `cycid == 0` and idle `cyc_state` (latching an explicit error without dropping ownership if `del_cyc` fails), clears and verifies magic, waits for bounded quiescence, and restores all three stock instructions verbatim with readback checks.
+When armed in `Cal RX Passive` or `Full L3.2 Shadow R6`, the EL0 module verifies all 12 stock preflight instruction words and checks cave word 0 (`0x412D8000`) against live/peer magic words, uploads the full `24,120 B` freestanding AArch64 EL1 payload (`.hdr` + zeroed `.state` + `.text` + `.rodata`, `0` FP/SIMD/`x18` instructions), installs three single-instruction branch hooks (`0x40E829C8`, `0x40E86144`, `0x40E86A84`), and publishes the cave magic word. When switched back to `Off` (or on module `STOP`), `H1` retires any active cyclic timer via direct `del_cyc`, EL0 confirms `cycid == 0` and idle `cyc_state` (latching an explicit error without dropping ownership if `del_cyc` fails), clears and verifies magic, waits for bounded quiescence, and restores all three stock instructions verbatim with readback checks.
 
 See [docs/architecture-and-benchmarks.md](docs/architecture-and-benchmarks.md) for hook sites, memory layout, coexistence details, and full test data.
 
@@ -132,9 +132,9 @@ python3 tests/verify_unicorn_lumix_vr.py --eg /path/to/zf-c301.eg.bin
 | Verification layer | Status | Scope & Notes |
 |---|---|---|
 | Static pin & preimage check | **PASS** | 3/3 hook preimages + 9 RTOS/`BVRSVC` preimages (12 total) + 32 KiB zero cave verified against stock C 3.01 EG. |
-| `.wlm` package & register audit | **PASS** | `35,652 B`, `relocations = 0`, `entry_abi = 1`, `50` CJK-safe UI strings, `5,486` EL1 + `2,444` EL0 insns, `0` FP/SIMD/`x18`. |
+| `.wlm` package & register audit | **PASS** | `35,544 B`, `relocations = 0`, `entry_abi = 1`, `50` CJK-safe UI strings, `5,486` EL1 + `2,417` EL0 insns, `0` FP/SIMD/`x18`. |
 | Host EL1 unit tests (ASan + UBSan) | **PASS** | 7/7 suites (including Boost `144 mm`, asymmetric span, zero-delta streak, fallback backoff & recovery) + 20,000-tick fuzz clean under `-Wall -Wextra -Werror`. |
-| Host EL0 lifecycle & fault tests | **PASS** | 6/6 sanitized suites covering 12-word & 32 KiB preflight, `del_cyc` failure HOLD, bounded `STOP`/`FX_BUSY` restoration, and `UINT32_MAX` UI length fuzz (`<= 43 B`). |
+| Host EL0 lifecycle & fault tests | **PASS** | 6/6 sanitized suites covering `0xA5` non-zero cold-boot LPDDR4X upload & reload re-arm, word-0 claim rejection, `del_cyc` failure HOLD, bounded `STOP`/`FX_BUSY` restoration, and `UINT32_MAX` UI length fuzz (`<= 43 B`). |
 | Causal 50,000-replay benchmark | **PASS** | `1.445%` (`24 ms`), `0.566%` (`8 ms`, `r = 0.9955`), `0.342%` (`4 ms`, `r = 0.9984`), `0` outside ticks, `0` reversals, `0` live `D7`. |
 | 3-axis Roll & timing edge suites | **PASS** | `98,000 / 98,000` randomized 3-axis segments (`1–25 ms`) clean; `0 ms` drift across jittered fractional callbacks. |
 | Unicorn ARM64 3-hook emulation | **PASS** | 5/5 binary suites covering unarmed passthrough, strict `H3` RAM-window filtering, `CAL_PASSIVE` zero-timer rule, direct `del_cyc` fault injection (`E_CTX`/`E_NOEXS`/`sta_cyc` rollback), and `H2` fast-`D0` + `POSTSERV` + Non-CPU focal. |

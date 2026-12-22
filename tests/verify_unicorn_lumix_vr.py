@@ -342,6 +342,7 @@ def main() -> None:
     assert cyc_log == [("acre", 8), ("sta", 7)]
     assert struct.unpack_from("<i", mu.mem_read(CAVE_RW_PA + 0xDC, 4))[0] == 7
     assert struct.unpack_from("<I", mu.mem_read(CAVE_RW_PA + 0x100, 4))[0] == 1  # ACTIVE
+    run_h2()  # refresh last_d0_cnt immediately before anti-double-fire check
     push_before = len(push_log)
     assert run_h1(2) == H1_RET_VA
     assert push_log[push_before:] == []
