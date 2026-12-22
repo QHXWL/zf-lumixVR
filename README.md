@@ -1,6 +1,6 @@
 <p align="right"><b>English</b> | <a href="README.zh-CN.md">简体中文</a></p>
 
-# zf-lumixVR (`v0.4.2` — L3.2 Multi-Hook `zf-lumix-vr.wlm`)
+# zf-lumixVR (`v0.4.3` — L3.2 Multi-Hook `zf-lumix-vr.wlm`)
 
 Multi-hook, **observation-only** video IBIS telemetry and Lumix-inspired Shadow R6 stabilization module for the **Nikon Zf (firmware C 3.01)** running [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra).
 
@@ -8,14 +8,14 @@ Multi-hook, **observation-only** video IBIS telemetry and Lumix-inspired Shadow 
 > Firmware modules run with full system privileges and patch live firmware code in memory. Bugs or unexpected firmware states can freeze or crash the camera, corrupt a memory card, or require removing the battery to recover. Read the [Disclaimer](#disclaimer) before using this module.
 
 > [!NOTE]
-> **Strictly observation-only (`0` live actuator writes) in `v0.4.2` (`zf-lumix-vr.wlm`):** `v0.4.2` runs the 3-stage Lumix-inspired supervisory controller and Nikon-envelope R6 shadow planner purely in parallel with the stock IBIS telemetry stream. It **never** sends live actuator positioning commands (`D7`), so physical sensor stabilization remains 100% stock Nikon behavior. Earlier `v0.1.0–v0.3.0` releases (`D2 0x0F` gain-envelope series) remain available in [Releases](../../releases).
+> **Strictly observation-only (`0` live actuator writes) in `v0.4.3` (`zf-lumix-vr.wlm`):** `v0.4.3` runs the 3-stage Lumix-inspired supervisory controller and Nikon-envelope R6 shadow planner purely in parallel with the stock IBIS telemetry stream. It **never** sends live actuator positioning commands (`D7`), so physical sensor stabilization remains 100% stock Nikon behavior. Earlier `v0.1.0–v0.3.0` releases (`D2 0x0F` gain-envelope series) remain available in [Releases](../../releases).
 
 ## Features
 
 - **Configurable Multi-Hook Telemetry (`H1` + `H2` + `H3`)**: Starts in **`Stock (24ms)`** cadence by default (zero extra cyclic timer bus load) and optionally enables a μITRON cyclic timer (`8 ms / 125 Hz` or `4 ms / 250 Hz` on an unused `BVRSVC` event flag bit) in `Full L3.2 Shadow R6` to sample 8 kHz integrated gyroscope deltas, asymmetric live dynamic travel spans, Hall sensor coordinates, accelerometer/orientation state, recording state, and unified CPU + Non-CPU lens focal length directly from the stock `D0` receive slot.
 - **Lumix-Inspired Shadow R6 Controller**: Clean-room 3-stage video IBIS supervisory model implementing Normal IS, Active IS, Boost IS (including the exact `140–240 mm` telephoto taper), and **Auto (Lumix)** automatic detection (walking gait, tripod & thermal bias tracking, intentional pan / fast-pan release, portrait/landscape orientation handling, and `<= 80 mm` focal-length gating).
 - **Nikon Mechanical Envelope Guard**: Enforces the Nikon Zf coupled octagonal XY travel envelope with live asymmetric `(span_x, span_y)` support (`|X| <= Lx`, `|Y| <= Ly`, `|X| + |Y| <= 1.414 L`), translation-dependent roll limit, and 3-actuator coordinate clamp with smooth trajectory recovery and zero immediate reversals.
-- **Fail-Closed Lifecycle, Runtime Preflight & Verified Teardown**: Boots in `Off` (zero EL1 hooks installed) on every camera power cycle. Before arming, verifies all 12 stock preimage words (3 hook sites + 9 RTOS/`BVRSVC` targets) and checks cave word 0 against live/peer magic words before overwriting all `24,120 B` of the cave (including zeroed `.state` `PROGBITS`; real cold-boot Window-3 LPDDR4X past `0x412667A4` is not boot-zeroed). On `Off` or module `STOP`, retires the cyclic timer via direct `del_cyc` with explicit failure latching, waits for bounded quiescence, clears and readback-verifies cave magic, and restores and readback-verifies all three stock instruction words verbatim.
+- **Persistent Settings, Error Reset/Retry & Verified Teardown**: Persists `Mode`, `Shadow Span`, `Profile`, and `Cadence` in `/FENESTRA/ZLVR.SEL` (`zf-lumix-vr m=<0..2> s=<0..4> p=<0..3> c=<0..2>`), restoring them on boot and auto-arming if saved non-Off. Before arming, verifies all 12 stock preimage words and checks cave word 0 against live/peer magic words before overwriting all `24,120 B` of the cave. On any error, press **`OK`** on **`Status`** (or switch `Mode`) to reset and retry cleanly — including retrying verified teardown if a `HOLD` restore error occurs. On `Off` or module `STOP`, retires the cyclic timer via direct `del_cyc`, waits for bounded quiescence, clears and readback-verifies cave magic, and restores all three stock instruction words verbatim.
 
 ## How Close Is It to Lumix Video Stabilization?
 
@@ -73,11 +73,11 @@ Open the Fenestra menu on the camera and select **`Lumix Video VR`** (`Multi-hoo
 
 | Control | Options | Description |
 |---|---|---|
-| **Mode** | `Off` (default), `Cal RX Passive`, `Full L3.2 Shadow R6` | Always starts in `Off` (no hooks installed) on every boot; no `.sel` file is persisted so the module remains fail-closed. |
+| **Mode** | `Off` (default), `Cal RX Passive`, `Full L3.2 Shadow R6` | Saved in `/FENESTRA/ZLVR.SEL` (`m=0..2`) along with `s=`, `p=`, `c=`; restores on boot and auto-arms when saved non-Off. |
 | **Shadow Span** | `2000 cnt`, `4000 cnt` (default), `8000 cnt`, `12000 cnt`, `19200 full` | Upper XY count cap applied to the shadow R6 planner (combined with live dynamic RX span when available). |
 | **Profile** | `Normal`, `Active`, `Boost`, `Auto (Lumix)` (default) | Selects a fixed Lumix-inspired pole profile or automatic mode switching. |
 | **Cadence** | `Stock (24ms)` (default), `8 ms (125Hz)`, `4 ms (250Hz)` | Controls the `H1` μITRON cyclic `D0` poll rate (`Stock (24ms)` creates no cyclic timer; `Cal RX Passive` never creates one). |
-| **Status** | Read-only live readout (auto-refreshes on arm, config change, and focus) | Shows `Off stock OK` when disarmed, or compact non-truncating telemetry `L<lc> F<2hex> <Z\|-> D:<det\|-> T<t> N<n> K<k> G<g> C<0\|1>` (lifecycle, fault hex, zero-`F1`/`F2` flag, detectors `W`/`T`/`P`/`F`/`C`/`R`, ticks, seq, cyclic ticks, shadow gap, cyclic active). |
+| **Status** | Interactive live readout / retry action | Shows `Off stock OK` when disarmed, compact telemetry `L<lc> F<2hex> <Z\|-> D:<det\|-> T<t> N<n> K<k> G<g> C<0\|1>` when armed, or `ERR s<st> r<res> [HOLD] OK:retry` on error. Press `OK` on `Status` to refresh telemetry or reset and retry after an error. |
 
 ## How It Works
 
@@ -108,7 +108,7 @@ Or using Fenestra's SDK builder directly after generating `src/zf_lvr_payload.h`
 
 ```sh
 mkdir -p /path/to/Fenestra/modules/zf-lumix-vr
-cp src/zf_lumix_vr.c src/zf_lvr_payload.h /path/to/Fenestra/modules/zf-lumix-vr/
+cp src/zf_lumix_vr.c src/zf_lvr_payload.h src/zf_sel.h /path/to/Fenestra/modules/zf-lumix-vr/
 cd /path/to/Fenestra
 python3 host/build_sdk_module.py modules/zf-lumix-vr/zf_lumix_vr.c \
   --id zf-lumix-vr --target zf-c301 --optimize s --output-dir build/zf-lumix-vr
@@ -132,9 +132,9 @@ python3 tests/verify_unicorn_lumix_vr.py --eg /path/to/zf-c301.eg.bin
 | Verification layer | Status | Scope & Notes |
 |---|---|---|
 | Static pin & preimage check | **PASS** | 3/3 hook preimages + 9 RTOS/`BVRSVC` preimages (12 total) + 32 KiB zero cave verified against stock C 3.01 EG. |
-| `.wlm` package & register audit | **PASS** | `35,544 B`, `relocations = 0`, `entry_abi = 1`, `50` CJK-safe UI strings, `5,486` EL1 + `2,417` EL0 insns, `0` FP/SIMD/`x18`. |
+| `.wlm` package & register audit | **PASS** | `40,108 B`, `relocations = 0`, `entry_abi = 1`, `51` CJK-safe UI strings, `5,486` EL1 + `3,513` EL0 insns, `0` FP/SIMD/`x18`. |
 | Host EL1 unit tests (ASan + UBSan) | **PASS** | 7/7 suites (including Boost `144 mm`, asymmetric span, zero-delta streak, fallback backoff & recovery) + 20,000-tick fuzz clean under `-Wall -Wextra -Werror`. |
-| Host EL0 lifecycle & fault tests | **PASS** | 6/6 sanitized suites covering `0xA5` non-zero cold-boot LPDDR4X upload & reload re-arm, word-0 claim rejection, `del_cyc` failure HOLD, bounded `STOP`/`FX_BUSY` restoration, and `UINT32_MAX` UI length fuzz (`<= 43 B`). |
+| Host EL0 lifecycle & fault tests | **PASS** | 6/6 sanitized suites covering `ZLVR.SEL` persistence & reboot auto-arm, zero choice-row overwrites, `OK:retry` & `Mode` error-reset paths (setup + `HOLD` teardown), `0xA5` cold-boot LPDDR4X upload, and `STOP`/`FX_BUSY` restoration. |
 | Causal 50,000-replay benchmark | **PASS** | `1.445%` (`24 ms`), `0.566%` (`8 ms`, `r = 0.9955`), `0.342%` (`4 ms`, `r = 0.9984`), `0` outside ticks, `0` reversals, `0` live `D7`. |
 | 3-axis Roll & timing edge suites | **PASS** | `98,000 / 98,000` randomized 3-axis segments (`1–25 ms`) clean; `0 ms` drift across jittered fractional callbacks. |
 | Unicorn ARM64 3-hook emulation | **PASS** | 5/5 binary suites covering unarmed passthrough, strict `H3` RAM-window filtering, `CAL_PASSIVE` zero-timer rule, direct `del_cyc` fault injection (`E_CTX`/`E_NOEXS`/`sta_cyc` rollback), and `H2` fast-`D0` + `POSTSERV` + Non-CPU focal. |

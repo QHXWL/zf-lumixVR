@@ -135,7 +135,7 @@ def main() -> None:
 
         env["PATH"] = os.pathsep.join([str(stage_bin), clean_path])
         stage_src.mkdir(parents=True, exist_ok=True)
-        for fn in ("zf_lumix_vr.c", "zf_lvr_payload.h"):
+        for fn in ("zf_lumix_vr.c", "zf_lvr_payload.h", "zf_sel.h"):
             shutil.copy2(ROOT / "src" / fn, stage_src / fn)
 
         subprocess.run(

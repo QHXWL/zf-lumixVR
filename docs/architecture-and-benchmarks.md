@@ -2,11 +2,11 @@
 
 # Architecture & Benchmark Verification
 
-Technical overview and verified simulation/emulation data for **`zf-lumix-vr` v0.4.2 (L3.2 Multi-Hook)** on **Nikon Zf C 3.01** (`zf-c301`).
+Technical overview and verified simulation/emulation data for **`zf-lumix-vr` v0.4.3 (L3.2 Multi-Hook)** on **Nikon Zf C 3.01** (`zf-c301`).
 
 ## 1. Hook Sites & Memory Map
 
-`zf-lumix-vr` (`v0.4.2`) occupies the 32 KiB stock-zeroed DRAM RX cave **`0x412D8000–0x412DFFFF`** (`8` pages; `24,120 B` payload, `5,486` EL1 + `2,417` EL0 AArch64 instructions, `0` FP/SIMD/`x18` instructions, `320 B` header) and installs three single-instruction branch hooks in `BVRSVC`:
+`zf-lumix-vr` (`v0.4.3`) occupies the 32 KiB stock-zeroed DRAM RX cave **`0x412D8000–0x412DFFFF`** (`8` pages; `24,120 B` payload, `5,486` EL1 + `3,513` EL0 AArch64 instructions, `0` FP/SIMD/`x18` instructions, `320 B` header) and installs three single-instruction branch hooks in `BVRSVC`:
 
 | Hook | VA | Stock Preimage | Role | Lock State |
 |---|---:|---:|---|---|

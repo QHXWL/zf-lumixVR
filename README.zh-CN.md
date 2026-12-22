@@ -1,6 +1,6 @@
 <p align="right"><a href="README.md">English</a> | <b>简体中文</b></p>
 
-# zf-lumixVR（`v0.4.2` — L3.2 多钩子 `zf-lumix-vr.wlm`）
+# zf-lumixVR（`v0.4.3` — L3.2 多钩子 `zf-lumix-vr.wlm`）
 
 面向 **尼康 Zf（固件 C 3.01）** 与 [WonderLantern/Fenestra](https://github.com/WonderLantern/Fenestra) 的多钩子、**纯观测模式**视频机身防抖（IBIS）遥测与类松下（Lumix 风格）Shadow R6 防抖模块。
 
@@ -8,14 +8,14 @@
 > 固件模块以最高系统权限运行，并会在内存中修补运行中的固件代码。任何缺陷或未预料的固件状态都可能导致相机死机、崩溃、存储卡数据损坏，或需要拔出电池恢复。使用前请先阅读[免责声明](#免责声明)。
 
 > [!NOTE]
-> **`v0.4.2`（`zf-lumix-vr.wlm`）为严格纯观测模式（`0` 次实时致动器写入）：** `v0.4.2` 仅在与原厂 IBIS 遥测流并行的影子路径中运行三阶类 Lumix 监管控制器及尼康行程包络 R6 规划器，**不会**向防抖微控制器下发任何实时位置控制命令（`D7`），相机的物理传感器防抖行为保持 100% 原厂状态。早期的 `v0.1.0–v0.3.0` 版本（`D2 0x0F` 增益包络系列）仍保留在 [Releases](../../releases) 中。
+> **`v0.4.3`（`zf-lumix-vr.wlm`）为严格纯观测模式（`0` 次实时致动器写入）：** `v0.4.3` 仅在与原厂 IBIS 遥测流并行的影子路径中运行三阶类 Lumix 监管控制器及尼康行程包络 R6 规划器，**不会**向防抖微控制器下发任何实时位置控制命令（`D7`），相机的物理传感器防抖行为保持 100% 原厂状态。早期的 `v0.1.0–v0.3.0` 版本（`D2 0x0F` 增益包络系列）仍保留在 [Releases](../../releases) 中。
 
 ## 功能特性
 
 - **可配置多钩子遥测（`H1` + `H2` + `H3`）**：默认以 **`Stock (24ms)`** 原厂周期启动（零额外周期定时器总线负载），在 `Full L3.2 Shadow R6` 模式下可按需切换至 `8 ms / 125 Hz` 或 `4 ms / 250 Hz` μITRON 周期轮询（使用 `BVRSVC` 未占用事件位），直接从原厂 `D0` 接收槽读取 8 kHz 积分陀螺增量、非对称实时动态行程上限、霍尔传感器坐标、加速度计与机身朝向、录像状态以及统一的 CPU / 非 CPU 手动镜头焦距。
 - **类 Lumix Shadow R6 控制器**：净室实现的三阶视频防抖监管算法，提供 Normal IS、Active IS、Boost IS（含精确 `140–240 mm` 长焦斜坡）与 **Auto (Lumix)** 自动模式识别（步行步态识别、三脚架与温漂偏置跟踪、主动摇摄/快速摇摄释放、横竖拍方向切换及 `<= 80 mm` 焦距门限）。
 - **尼康机械行程包络守卫**：在影子轨迹规划中支持实时非对称 `(span_x, span_y)` 行程并严格约束尼康 Zf 的耦合八边形 XY 机械行程包络（`|X| <= Lx`、`|Y| <= Ly`、`|X| + |Y| <= 1.414 L`）、平移相关的滚转限幅及三致动器坐标限幅，实现零瞬时反向碰撞的平滑恢复。
-- **安全关闭默认、运行期预检与已验证拆卸**：每次开机均默认处于 `Off`（不安装任何 EL1 钩子）。武装前逐字校验全部 12 处原厂前置指令（3 处钩子 + 9 处 RTOS/`BVRSVC` 入口）并校验洞穴首字是否被活动模块占用，随后完整覆盖上传 `24,120 B` 载荷（含显式清零的 `.state` `PROGBITS`；实体相机 `0x412667A4` 之上的 Window-3 LPDDR4X 冷启动不自动清零）。切回 `Off` 或模块 `STOP` 时，通过直接 `del_cyc` 回收周期定时器（失败时显式锁存并保留已修补所有权）、等待有界排空、清除并回读验证魔数，最后逐字恢复并回读校验全部 3 条原厂指令。
+- **设置持久化、错误重置重试与已验证拆卸**：将 `Mode`、`Shadow Span`、`Profile` 与 `Cadence` 持久化至 `/FENESTRA/ZLVR.SEL`（`zf-lumix-vr m=<0..2> s=<0..4> p=<0..3> c=<0..2>`），开机自动恢复并在非 `Off` 时自动武装。武装前校验全部 12 处原厂前置指令及洞穴首字，随后完整覆盖上传 `24,120 B` 载荷。任意报错时，可在 **`Status`** 行按 **`OK`**（或切换 `Mode`）安全重置并重试——含 `HOLD` 卸载错误后的受控重试拆卸。切回 `Off` 或模块 `STOP` 时通过直接 `del_cyc` 回收周期定时器、有界排空并逐字恢复校验全部 3 条原厂指令。
 
 ## 与 Lumix 视频防抖有多接近？
 
@@ -73,11 +73,11 @@ find /Volumes/<CARD>/FENESTRA -name '._*' -delete
 
 | 选项 | 可选值 | 说明 |
 |---|---|---|
-| **Mode** | `Off`（默认）、`Cal RX Passive`、`Full L3.2 Shadow R6` | 每次开机默认处于 `Off`（不写入任何钩子），且不写 `.sel` 持久化文件以保持安全关闭。 |
+| **Mode** | `Off`（默认）、`Cal RX Passive`、`Full L3.2 Shadow R6` | 连同 `s=`、`p=`、`c=` 持久化至 `/FENESTRA/ZLVR.SEL`；开机自动恢复并在非 `Off` 时自动武装。 |
 | **Shadow Span** | `2000 cnt`、`4000 cnt`（默认）、`8000 cnt`、`12000 cnt`、`19200 full` | 影子 R6 规划器的 XY 行程计数上限（与实时 RX 动态行程取最小值）。 |
 | **Profile** | `Normal`、`Active`、`Boost`、`Auto (Lumix)`（默认） | 选择固定类 Lumix 极点配置或自动模式切换。 |
 | **Cadence** | `Stock (24ms)`（默认）、`8 ms (125Hz)`、`4 ms (250Hz)` | 设置 `H1` μITRON 周期 `D0` 轮询频率（`Stock (24ms)` 与 `Cal RX Passive` 不创建周期定时器）。 |
-| **Status** | 只读实时状态行（武装、变更参数及聚焦时自动刷新） | 未启用时显示 `Off stock OK`；启用后显示防截断紧凑遥测 `L<lc> F<2hex> <Z\|-> D:<det\|-> T<t> N<n> K<k> G<g> C<0\|1>`（生命周期、故障位、零 `F1`/`F2` 标志、检测标志 `W`/`T`/`P`/`F`/`C`/`R`、回调数、序列数、周期计数、影子间隙与定时器状态）。 |
+| **Status** | 交互式状态行 / 错误重试按钮 | 未启用时显示 `Off stock OK`；启用后显示紧凑遥测 `L<lc> F<2hex> <Z\|-> D:<det\|-> T<t> N<n> K<k> G<g> C<0\|1>`；报错时显示 `ERR s<st> r<res> [HOLD] OK:retry`，按 `OK` 即可刷新或重置重试。 |
 
 ## 工作原理
 
@@ -108,7 +108,7 @@ python3 tools/build_wlm.py \
 
 ```sh
 mkdir -p /path/to/Fenestra/modules/zf-lumix-vr
-cp src/zf_lumix_vr.c src/zf_lvr_payload.h /path/to/Fenestra/modules/zf-lumix-vr/
+cp src/zf_lumix_vr.c src/zf_lvr_payload.h src/zf_sel.h /path/to/Fenestra/modules/zf-lumix-vr/
 cd /path/to/Fenestra
 python3 host/build_sdk_module.py modules/zf-lumix-vr/zf_lumix_vr.c \
   --id zf-lumix-vr --target zf-c301 --optimize s --output-dir build/zf-lumix-vr
@@ -132,9 +132,9 @@ python3 tests/verify_unicorn_lumix_vr.py --eg /path/to/zf-c301.eg.bin
 | 验证层级 | 状态 | 覆盖范围与说明 |
 |---|---|---|
 | 静态锚点与前置指令校验 | **通过** | 3/3 钩子指令 + 9 处 RTOS/`BVRSVC` 指令（共 12 字）+ 32 KiB 零填充洞穴均已对照原厂 C 3.01 EG 校验。 |
-| `.wlm` 封装与寄存器审计 | **通过** | `35,544 B`，`relocations = 0`，`entry_abi = 1`，`50` 条 CJK 安全 UI 字符串，`5,486` 条 EL1 + `2,417` 条 EL0 指令，`0` 条 FP/SIMD/`x18`。 |
+| `.wlm` 封装与寄存器审计 | **通过** | `40,108 B`，`relocations = 0`，`entry_abi = 1`，`51` 条 CJK 安全 UI 字符串，`5,486` 条 EL1 + `3,513` 条 EL0 指令，`0` 条 FP/SIMD/`x18`。 |
 | 主机 EL1 单元测试（ASan + UBSan） | **通过** | 7/7 测试套件（含 Boost `144 mm`、非对称行程、零增量计数、回退退避与恢复）+ 20,000 周期模糊测试在 `-Wall -Wextra -Werror` 下全部通过。 |
-| 主机 EL0 生命周期与故障注入 | **通过** | 6/6 消毒测试套件覆盖 `0xA5` 非零冷启动 LPDDR4X 上传与重载复装、首字魔数冲突拒绝、`del_cyc` 失败锁存、有界 `STOP`/`FX_BUSY` 恢复及 `UINT32_MAX` UI 长度模糊测试（`<= 43 B`）。 |
+| 主机 EL0 生命周期与故障注入 | **通过** | 6/6 消毒测试套件覆盖 `ZLVR.SEL` 持久化与重启自动武装、零菜单行回写覆盖、`OK:retry` 与 `Mode` 错误重置重试（安装 + `HOLD` 卸载）、`0xA5` 冷启动 LPDDR4X 上传及 `STOP`/`FX_BUSY` 恢复。 |
 | 50,000 次因果基准测试 | **通过** | `1.445%`（`24 ms`）、`0.566%`（`8 ms`, `r = 0.9955`）、`0.342%`（`4 ms`, `r = 0.9984`），`0` 越界周期、`0` 瞬时反转、`0` 实时 `D7`。 |
 | 三轴滚转与时钟边界测试 | **通过** | `98,000 / 98,000` 段随机三轴轨迹（`1–25 ms`）零越界、零非零末速度；小数周期抖动时钟漂移 `0 ms`。 |
 | Unicorn ARM64 三钩子仿真 | **通过** | 5/5 二进制用例覆盖未启用直通、严格 `H3` RAM 窗口过滤、`CAL_PASSIVE` 零定时器规则、直接 `del_cyc` 故障注入（`E_CTX`/`E_NOEXS`/`sta_cyc` 回滚）及 `H2` 快速 `D0` + `POSTSERV` + 非 CPU 焦距。 |
